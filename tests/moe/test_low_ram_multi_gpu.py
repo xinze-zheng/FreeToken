@@ -245,3 +245,186 @@ def test_low_ram_tp2_matches_single_gpu(tmp_path, single_gpu_reference, pool_mod
         torch.testing.assert_close(tp_dec[step], ref_dec[step], atol=2e-2, rtol=2e-2)
     for l in range(L):
         torch.testing.assert_close(tp_pf[l], ref_pf[l], atol=2e-2, rtol=2e-2)
+
+
+def _nvfp4_raw(seed: int = 73):
+    g = torch.Generator().manual_seed(seed)
+    raw = []
+    for _ in range(L):
+        raw.append({
+            "gate": torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8, generator=g),
+            "up": torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8, generator=g),
+            "gate_scale": (torch.rand((E, I, H // 16), generator=g) * 0.5 + 0.1).to(torch.float8_e4m3fn),
+            "up_scale": (torch.rand((E, I, H // 16), generator=g) * 0.5 + 0.1).to(torch.float8_e4m3fn),
+            "gate_global": torch.full((E,), 0.05, dtype=torch.float32),
+            "up_global": torch.full((E,), 0.05, dtype=torch.float32),
+            "down": torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, generator=g),
+            "down_scale": (torch.rand((E, H, I // 16), generator=g) * 0.5 + 0.1).to(torch.float8_e4m3fn),
+            "down_global": torch.full((E,), 0.05, dtype=torch.float32),
+        })
+    return raw
+
+
+def _nvfp4_qcfg():
+    from freetoken.layers.quantization import QuantConfig
+
+    return QuantConfig.from_hf({
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "nvfp4-pack-quantized",
+            "config_groups": {
+                "group_0": {
+                    "format": "nvfp4-pack-quantized",
+                    "targets": ["Linear"],
+                    "weights": {"num_bits": 4, "type": "float", "symmetric": True, "strategy": "tensor_group", "group_size": 16},
+                    "input_activations": {"num_bits": 4, "type": "float", "symmetric": True, "strategy": "tensor_group", "group_size": 16},
+                }
+            },
+        }
+    })
+
+
+def _tp2_nvfp4_worker(rank: int, store_path: str, pool_mode: str, strategy: str, out_path: str):
+    import torch.distributed as dist
+
+    from freetoken.core import Context, set_global_ctx
+    from freetoken.distributed import set_tp_info
+    from freetoken.distributed.plan import ExpertGroup
+    from freetoken.layers.moe import OffloadMoELayer
+    from freetoken.moe.cpu_executor import CpuMoeExecutor, physical_core_cpus
+    from freetoken.moe.low_ram import plan_low_ram
+    from freetoken.moe.offload_cache import OffloadMoeCache
+    from freetoken.moe.shared_banks import load_placed_low_ram_expert_banks
+    from freetoken.moe.split_experts import SplitExperts
+
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+    dist.init_process_group("nccl", init_method=f"file://{store_path}", rank=rank, world_size=2)
+    try:
+        set_tp_info(rank, 2)
+        ctx = Context(page_size=1)
+        set_global_ctx(ctx)
+        cores = physical_core_cpus()
+        node_cores = {0: cores[:8]} if strategy == "hybrid" else None
+        placement = plan_expert_placement(
+            I, [0, 0], mode=pool_mode, alignment=256, node_cores=node_cores, threads=3, reserve=1
+        )
+        split = SplitExperts(placement, rank)
+        eg = ExpertGroup(2, I, shard=(split.shard.start, split.shard.stop))
+        qcfg = _nvfp4_qcfg()
+        decode_target = "hybrid" if strategy == "hybrid" else "gpu"
+        layers = [
+            OffloadMoELayer(
+                l, E, TOPK, H, I, activation="swiglu_clamp", limit=10.0,
+                strategy=strategy, decode_target=decode_target, expert_group=eg,
+                quant_config=qcfg, prefix=f"layers.{l}.experts",
+            )
+            for l in range(L)
+        ]
+        method = layers[0].quant_method
+        plan = plan_low_ram(
+            num_layers=L, num_experts=E, cache_size=CACHE_SIZE, prefill_overlap=False,
+            top_k=TOPK, decode_target=decode_target, spare_override=4,
+        )
+        raw = _nvfp4_raw()
+        banks, load_res = load_placed_low_ram_expert_banks(
+            placement, rank, method, lambda ls: ((l, 0, E, raw[l]) for l in ls), plan=plan, device=device,
+        )
+        source_runs = split.low_ram_source_runs(method, banks)
+        cache = OffloadMoeCache(
+            num_layers=L, num_experts=E, cache_size=CACHE_SIZE, device=device,
+            prefill_overlap=False, quant_format=banks.quant_format,
+            decode_target=decode_target, hybrid_max_fetch=2, layout=method.layout(),
+        )
+        cache.set_low_ram_sources(load_res, source_runs=source_runs, evict_mode="concurrent", d2h_engine="sm")
+        for l in layers:
+            l.offload_cache = cache
+        if strategy == "hybrid":
+            pool_cores = split.attach_cpu_pool(cache)
+            if pool_cores is not None:
+                executor = CpuMoeExecutor(
+                    cache, top_k=TOPK, activation="swiglu_clamp", apply_router_weight_on_input=False,
+                    num_threads=len(pool_cores), max_tokens=2, device=device, swiglu_limit=10.0,
+                    layer_formats=[method.cpu_spec()] * L, core_ids=list(pool_cores),
+                )
+                cache.set_cpu_executor(executor)
+        gen = torch.Generator().manual_seed(909)
+        outs = []
+        for _ in range(12):
+            x = torch.randn(1, H, dtype=torch.bfloat16, generator=gen).to(device) * 0.2
+            out = x
+            with ctx.forward_batch(SimpleNamespace(is_prefill=False)):
+                for l in range(L):
+                    ids = torch.randperm(E, generator=gen)[:TOPK].unsqueeze(0).to(torch.int32).to(device)
+                    w = torch.softmax(torch.randn(1, TOPK, generator=gen), dim=-1).to(device)
+                    out = x + layers[l].routed_forward(out, w, ids) * 0.1
+            cache.flush_evict()
+            torch.cuda.synchronize(device)
+            outs.append(out.float().cpu())
+        cache.low_ram.verify_invariants(cache)
+        if rank == 0:
+            torch.save((outs, plan.dram_total), out_path)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.fixture(scope="module")
+def single_gpu_nvfp4_reference():
+    from freetoken.core import Context, set_global_ctx
+    from freetoken.distributed import set_tp_info
+    from freetoken.distributed.info import get_tp_info
+    from freetoken.layers.moe import OffloadMoELayer
+    from freetoken.moe.expert_banks import build_expert_banks
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    device = torch.device("cuda:0")
+    try:
+        get_tp_info()
+    except RuntimeError:
+        set_tp_info(0, 1)
+    ctx = Context(page_size=1)
+    set_global_ctx(ctx)
+    qcfg = _nvfp4_qcfg()
+    layers = [
+        OffloadMoELayer(
+            l, E, TOPK, H, I, activation="swiglu_clamp", limit=10.0,
+            strategy="offload", decode_target="gpu", quant_config=qcfg, prefix=f"layers.{l}.experts",
+        )
+        for l in range(L)
+    ]
+    raw = _nvfp4_raw()
+    banks = build_expert_banks(layers[0].quant_method, L, ((l, 0, E, raw[l]) for l in range(L)), device=device)
+    cache = OffloadMoeCache(
+        num_layers=L, num_experts=E, cache_size=CACHE_SIZE, device=device,
+        prefill_overlap=False, quant_format=banks.quant_format, decode_target="gpu",
+        layout=layers[0].quant_method.layout(),
+    )
+    cache.set_bank_sources(banks.sources)
+    for l in layers:
+        l.offload_cache = cache
+    gen = torch.Generator().manual_seed(909)
+    ref = []
+    for _ in range(12):
+        x = torch.randn(1, H, dtype=torch.bfloat16, generator=gen).to(device) * 0.2
+        out = x
+        with ctx.forward_batch(SimpleNamespace(is_prefill=False)):
+            for l in range(L):
+                ids = torch.randperm(E, generator=gen)[:TOPK].unsqueeze(0).to(torch.int32).to(device)
+                w = torch.softmax(torch.randn(1, TOPK, generator=gen), dim=-1).to(device)
+                out = x + layers[l].routed_forward(out, w, ids) * 0.1
+        torch.cuda.synchronize(device)
+        ref.append(out.float().cpu())
+    return ref
+
+
+@two_gpus
+@pytest.mark.parametrize("pool_mode", ["rank", "numa"])
+@pytest.mark.parametrize("strategy", ["offload", "hybrid"])
+def test_low_ram_tp2_nvfp4_matches_single_gpu(tmp_path, single_gpu_nvfp4_reference, pool_mode, strategy):
+    store = str(tmp_path / f"nvfp4_{pool_mode}_{strategy}")
+    out_path = str(tmp_path / f"nvfp4_{pool_mode}_{strategy}.pt")
+    mp.spawn(_tp2_nvfp4_worker, args=(store, pool_mode, strategy, out_path), nprocs=2, join=True)
+    outs, dram_total = torch.load(out_path, weights_only=False)
+    assert dram_total < L * E
+    for step in range(12):
+        torch.testing.assert_close(outs[step], single_gpu_nvfp4_reference[step], atol=2e-2, rtol=2e-2)

@@ -151,7 +151,7 @@ Builds directly on PR #952 (`SplitExperts`):
 - **`--moe-host-pool rank`**: Each TP rank owns a disjoint intermediate slice of width `I / N`, its own GPU VRAM cache, its own NUMA-bound unified DRAM bank of `D_total` rows, and its own async eviction stream. Peak DRAM per NUMA node drops proportionally to total GPU VRAM on that node, and `check_node_memory` validates the reduced DRAM footprint.
 - **`--moe-host-pool numa`**: Ranks sharing a NUMA node share one wide unified DRAM bank (`D_total` wide rows) and one CPU pool. Because all ranks observe identical routing and run identical deterministic LRU ensure kernels, every rank selects the same `(e_in, e_out, d_spare)` and scatters its own disjoint slice into the shared wide DRAM row via Triton `shard_copy_scatter` (reverse of `shard_copy`, using `programs >= 2` to saturate PCIe Gen3 x16 at 12.31 GB/s vs 10.28 GB/s at `programs=1`, and skipping `run_zero` banks so non-owner ranks never overwrite biases). Calling `cache.flush_evict()` before the layer's NCCL `all_reduce` establishes cross-rank visibility of all scattered slices in DRAM before the node's CPU pool can read `e_out` in any later layer.
 - **Single-Pass Wave Loader**: `load_placed_low_ram_expert_banks` reads the checkpoint once across all TP ranks in waves of `world_size` layers; DRAM-destined rows pack directly into each bank's reduced `SharedBankArena`, while VRAM-destined rows pass through a small temporary wave-staging `memfd` (unmapped and closed immediately after wave loading) and copy H2D into each rank's GPU VRAM. All ranks synchronize `moe_cache_size` via `all_reduce(MIN)` before planning so every rank constructs an identical `LowRamPlan`.
-- **Verified in `tests/moe/test_low_ram_multi_gpu.py`**: 8/8 2-GPU tests passing (`rank` + `numa` host pools x `offload` + `hybrid` x `prefill_overlap=False/True`, `concurrent` + `post_cpu`), matching single-GPU reference and passing `verify_invariants`, alongside 55/55 `tests/moe/test_expert_shard.py` and 9/9 `tests/moe/test_low_ram.py` (72/72 total).
+- **Verified in `tests/moe/test_low_ram_multi_gpu.py`**: 12/12 2-GPU tests passing (8 `ds_fp4` cases covering `rank` + `numa` x `offload` + `hybrid` x `prefill_overlap=False/True`, `concurrent` + `post_cpu`, plus 4 `nvfp4` cases covering `rank` + `numa` x `offload` + `hybrid`), matching single-GPU references and passing `verify_invariants`, alongside 55/55 `tests/moe/test_expert_shard.py` and 9/9 `tests/moe/test_low_ram.py`.
 
 ## Multi-GPU End-to-End Benchmarks (`l48-1`, `DeepSeek-V4-Flash`, 137.06 GiB Experts)
 
@@ -180,6 +180,19 @@ With 8x L4 GPUs, **8,391–8,401 of 11,008 experts (~76.3%)** live exclusively i
 | **`offload` `--moe-low-ram` (`rank`)** | **32.90 GiB (-104.3)** | **48.44 GiB (-104.3)** | 231.1 s | **29.75 tok/s (+8.7%)** | **2244 ms (-32.8%)** | **5.58 s (-18.3%)** | **76.64 tok/s (+5.9%)** | **98.0%** |
 | `hybrid` baseline (`numa`) | 137.18 GiB | 152.74 GiB | 255.2 s | 28.24 tok/s | 3760 ms | 7.35 s | 70.36 tok/s | 91.6% |
 | **`hybrid` `--moe-low-ram` (`numa`, `conc`)** | **32.65 GiB (-104.5)** | **48.32 GiB (-104.4)** | **243.1 s (-12s)** | **28.06 tok/s (-0.6%)** | **3286 ms (-12.6%)** | **6.71 s (-8.7%)** | **74.78 tok/s (+6.3%)** | **96.7%** |
+
+### `GLM-5.3-Flash` NVFP4 (`--tp 8`, 8x NVIDIA L4 across NUMA Nodes 0 & 1, `cache_size=9751`, `prefill_overlap=True`)
+
+Measured on `GLM-5.3-Flash` (185 GiB checkpoint, 42 MoE layers x 288 NVFP4 experts = 12,096 routed experts, ~161 GiB expert DRAM, `top_k=8`, hybrid KDA + DSA + mHC) via `python -m freetoken --text-model-only --max-seq-len 8192 --moe-cache-auto --cuda-graph-max-bs 4 --max-running-requests 4` (`--moe-hybrid-max-fetch 2` for `hybrid`). Zero files under `python/freetoken/models/glm5_next/` were modified.
+
+With 8x L4 GPUs, **9,159–9,167 of 12,096 experts (~75.8%)** reside exclusively in GPU VRAM, cutting host expert DRAM by **4.1x (-121.2 to -121.8 GiB)** so the 185 GiB model serves in **54.3–54.7 GiB total host RAM** while running significantly faster end-to-end than baseline:
+
+| Configuration | Expert DRAM (`PssShmem`) | Total Host RAM (`Pss`) | Startup | bs=1 TTFT | bs=1 Decode | bs=4 Mean TTFT | bs=4 Total | bs=4 Agg Decode | bs=4 Hit Rate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `offload` baseline (`rank`) | 161.24 GiB | 176.47 GiB | 282.8 s | 3570 ms | 26.66 tok/s | 7150 ms | 10.16 s | 85.15 tok/s | 96.7% |
+| **`offload` `--moe-low-ram` (`rank`)** | **39.45 GiB (-121.8)** | **54.74 GiB (-121.7)** | 292.4 s | **1080 ms (-70%)** | **31.61 tok/s (+18.6%)** | **2178 ms (-70%)** | **5.11 s (-50%)** | **87.34 tok/s (+2.6%)** | **97.7%** |
+| `hybrid` baseline (`numa`) | 160.14 GiB | 175.39 GiB | 328.5 s | 3992 ms | 25.97 tok/s | 7939 ms | 11.23 s | 77.95 tok/s | 92.7% |
+| **`hybrid` `--moe-low-ram` (`numa`, `conc`)** | **38.97 GiB (-121.2)** | **54.33 GiB (-121.1)** | **300.5 s (-28s)** | **1246 ms (-69%)** | **29.94 tok/s (+15.3%)** | **3072 ms (-61%)** | **6.10 s (-46%)** | **84.58 tok/s (+8.5%)** | **96.9%** |
 
 ### Multi-GPU Takeaways
 
