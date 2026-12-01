@@ -172,7 +172,7 @@ class GraphRunner:
 
     def _run_forward(self) -> Any:
         out = self.forward()
-        if self.moe_offload_cache is not None:
+        if self.moe_offload_cache is not None and hasattr(self.moe_offload_cache, "flush_evict"):
             self.moe_offload_cache.flush_evict()
         return out
 

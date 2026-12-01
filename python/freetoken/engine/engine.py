@@ -886,7 +886,7 @@ class Engine:
         # --expert-load: serial/parallel force the read; auto (None) lets load_expert_banks
         # pick (parallel for scattered experts, with a low-RAM fallback to serial).
         expert_parallel = {"serial": False, "parallel": True}.get(config.expert_load, None)
-        if config.moe_low_ram:
+        if getattr(config, "moe_low_ram", False):
             return self._init_low_ram_offload_moe_cache(config, method, layer_methods, expert_parallel)
         check_locked_fetch_config(config)
         # --moe-cpu-layers auto without a manual pin budget: load unpinned, then pin layers until the driver refuses (settle_banks)
@@ -2515,7 +2515,7 @@ def _adjust_config(config: EngineConfig):
             f"{config.moe_strategy!r}); use --moe-strategy cpu to run all layers on CPU"
         )
 
-    if is_moe and config.moe_low_ram:
+    if is_moe and getattr(config, "moe_low_ram", False):
         if config.moe_strategy not in ("offload", "hybrid"):
             raise ValueError(
                 f"--moe-low-ram requires --moe-strategy offload or hybrid (got {config.moe_strategy!r})"

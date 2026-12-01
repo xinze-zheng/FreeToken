@@ -572,7 +572,7 @@ class LowRamDramState:
                 self.dtoh_vram_slots,
                 self.num_dtoh,
                 word=cache._shard_word,
-                programs=max(1, self.evict_bpb),
+                programs=max(2, self.evict_bpb),
             )
             return
         if self._aligned_16:
