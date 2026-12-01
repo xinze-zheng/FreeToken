@@ -316,10 +316,12 @@ class CpuMoeExecutor:
             "w": alloc_io(self.max_tokens, self.top_k, dtype=torch.float32),
             "y": alloc_io(self.max_tokens, self.H, dtype=torch.bfloat16),
         }
+        # Low-RAM mode addresses a unified [dram_total, ...] DRAM bank by dynamic slot id.
+        num_bank_rows = cache.low_ram.dram_total if getattr(cache, "low_ram", None) is not None else self.num_experts
         self._ext = _cpu_moe.CpuMoeExecutor(
             num_threads=nthreads,
             num_layers=self.num_layers,
-            num_experts=self.num_experts,
+            num_experts=num_bank_rows,
             top_k=self.top_k,
             hidden_size=self.H,
             inter_size=self.I,

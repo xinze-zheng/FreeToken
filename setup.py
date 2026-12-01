@@ -269,6 +269,8 @@ setup(
                 "python/freetoken/kernel/csrc/cpu_moe/cpu_moe_ext.cpp",
                 "python/freetoken/kernel/csrc/cpu_moe/locked_fetch.cpp",
                 "python/freetoken/kernel/csrc/cpu_moe/locked_fetch_io.cu",
+                "python/freetoken/kernel/csrc/cpu_moe/low_ram_evict.cpp",
+                "python/freetoken/kernel/csrc/cpu_moe/low_ram_evict_io.cu",
                 f"python/freetoken/kernel/csrc/cpu_moe/gpu_sync_{'hip' if IS_ROCM else 'cuda'}.cpp",
                 "python/freetoken/kernel/csrc/cpu_moe/gpu_sync_io.cu",
                 *sorted(
