@@ -117,57 +117,82 @@ def _huffman_tables(
     return lut, code_arr, len_arr
 
 
-def df11_compress(weight: torch.Tensor, chunk: int = DF11_CHUNK, lmax: int = DF11_LMAX) -> dict:
-    """Compress a 2-D BF16 ``weight`` into the DF11 tensor bundle (see module docstring)."""
+def df11_compress(
+    weight: torch.Tensor, chunk: int = DF11_CHUNK, lmax: int = DF11_LMAX, col_block: int = 16384
+) -> dict:
+    """Compress a 2-D BF16 ``weight`` into the DF11 tensor bundle (see module docstring).
+
+    Blocked across interleaved columns (``col_block`` chunks at a time) so peak scratch stays
+    bounded even on wide fused projections (~100M+ elements).
+    """
     assert weight.dtype == torch.bfloat16 and weight.dim() == 2
     out_features, in_features = weight.shape
     dev = weight.device
-    bits = weight.reshape(-1).view(torch.int16).to(torch.int64) & 0xFFFF
-    n = bits.numel()
-    exp = ((bits >> 7) & 0xFF).to(torch.int64)
-    low8 = (((bits >> 15) & 1) << 7 | (bits & 0x7F)).to(torch.uint8)
-
-    # Per-tensor canonical Huffman over the exponent histogram.
-    hist = torch.bincount(exp, minlength=256)
-    lut, code_arr, len_arr = _huffman_tables(hist, lmax, dev)
-
-    w_code = code_arr[exp]  # [N]
-    w_len = len_arr[exp]  # [N]
+    flat_u16 = weight.reshape(-1).contiguous().view(torch.int16)
+    n = flat_u16.numel()
 
     # Interleaved layout: G chunks, chunk j owns positions {j, j+G, ...}. Bit offset of a
     # position p=i*G+j is chunk_start[j] + (sum of code lengths of rows 0..i-1 in column j).
     num_chunks = (n + chunk - 1) // chunk  # G
-    rows = (n + num_chunks - 1) // num_chunks  # max symbols per chunk (~= chunk)
-    len_pad = torch.zeros(rows * num_chunks, dtype=torch.int64, device=dev)
-    len_pad[:n] = w_len
-    len_2d = len_pad.view(rows, num_chunks)  # [i, j] -> position i*G+j (0-length where padded)
-    col_bits = len_2d.sum(0)  # [G] bits per chunk
+    rows = (n + num_chunks - 1) // num_chunks if num_chunks else 0  # max symbols per chunk (~= chunk)
+    low8 = torch.empty(n, dtype=torch.uint8, device=dev)
+
+    # Pass 1: exponent histogram + raw sign|mantissa (flat-blocked).
+    hist = torch.zeros(256, dtype=torch.int64, device=dev)
+    elem_block = max(chunk * col_block, 1)
+    for p0 in range(0, n, elem_block):
+        p1 = min(p0 + elem_block, n)
+        b = flat_u16[p0:p1].to(torch.int32) & 0xFFFF
+        hist += torch.bincount((b >> 7) & 0xFF, minlength=256)
+        low8[p0:p1] = (((b >> 15) & 1) << 7 | (b & 0x7F)).to(torch.uint8)
+    lut, code_arr, len_arr = _huffman_tables(hist, lmax, dev)
+
+    # Pass 2: per-column bit lengths -> exclusive-cumsum chunk_start (column-blocked).
+    col_bits = torch.empty(num_chunks, dtype=torch.int64, device=dev)
+    row_off = torch.arange(rows, dtype=torch.int64, device=dev)[:, None] * num_chunks
+    for j0 in range(0, num_chunks, col_block):
+        j1 = min(j0 + col_block, num_chunks)
+        idx = row_off + torch.arange(j0, j1, dtype=torch.int64, device=dev)[None, :]
+        valid = idx < n
+        b = flat_u16[idx.clamp(max=max(n - 1, 0))].to(torch.int32) & 0xFFFF
+        col_bits[j0:j1] = (len_arr[(b >> 7) & 0xFF] * valid).sum(0)
+
     chunk_start = torch.zeros(num_chunks, dtype=torch.int64, device=dev)
     chunk_start[1:] = torch.cumsum(col_bits, 0)[:-1]  # chunks concatenated in j order
-    col_prefix = torch.zeros_like(len_2d)
-    col_prefix[1:] = torch.cumsum(len_2d, 0)[:-1]  # exclusive prefix down each column
-    off = (chunk_start[None, :] + col_prefix).reshape(-1)[:n]  # [N] bit offset per position
     total_bits = int(chunk_start[-1].item() + col_bits[-1].item()) if n else 0
 
-    # Scatter each MSB-first code into 32-bit words. A code touches word w (high part) and
-    # possibly w+1 (low part); the two parts occupy disjoint bits, so index_add (sum) == OR.
+    # Pass 3: scatter each MSB-first code into 32-bit words (column-blocked). A code touches
+    # word w (high part) and possibly w+1 (low part); the two parts occupy disjoint bits, so
+    # index_add (sum) == OR.
     num_words = (total_bits + 31) // 32 + 2  # +2 pad so the decoder can always read w and w+1
-    o = off & 31
-    word = off >> 5
-    bits_in_w = torch.minimum(w_len, 32 - o)
-    rem = w_len - bits_in_w
-    high = (w_code >> rem) << (32 - o - bits_in_w)
-    low = (w_code & ((1 << rem) - 1)) << (32 - rem)
     words = torch.zeros(num_words, dtype=torch.int64, device=dev)
-    words.index_add_(0, word, high)
-    words.index_add_(0, word + 1, low)
+    for j0 in range(0, num_chunks, col_block):
+        j1 = min(j0 + col_block, num_chunks)
+        idx = row_off + torch.arange(j0, j1, dtype=torch.int64, device=dev)[None, :]
+        valid = idx < n
+        b = flat_u16[idx.clamp(max=max(n - 1, 0))].to(torch.int32) & 0xFFFF
+        exp = (b >> 7) & 0xFF
+        w_len = len_arr[exp] * valid
+        col_prefix = torch.zeros_like(w_len)
+        col_prefix[1:] = torch.cumsum(w_len, 0)[:-1]  # exclusive prefix down each column
+        off = (chunk_start[None, j0:j1] + col_prefix)[valid]
+        w_code_v = code_arr[exp[valid]]
+        w_len_v = w_len[valid]
+        o = off & 31
+        word = off >> 5
+        bits_in_w = torch.minimum(w_len_v, 32 - o)
+        rem = w_len_v - bits_in_w
+        high = (w_code_v >> rem) << (32 - o - bits_in_w)
+        low = (w_code_v & ((1 << rem) - 1)) << (32 - rem)
+        words.index_add_(0, word, high)
+        words.index_add_(0, word + 1, low)
     bitstream = (words & 0xFFFFFFFF).to(torch.int32)
 
     return {
-        "low8": low8.to(dev),
-        "bitstream": bitstream.to(dev),
-        "chunk_start": chunk_start.to(torch.int32).to(dev),
-        "lut": lut.to(dev),
+        "low8": low8,
+        "bitstream": bitstream,
+        "chunk_start": chunk_start.to(torch.int32),
+        "lut": lut,
         "meta": (out_features, in_features, n, num_chunks, rows, lmax),
     }
 
