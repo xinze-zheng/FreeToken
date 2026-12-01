@@ -25,18 +25,18 @@ _INF_USAGE = (1 << 63) - 1
 
 
 def evict_mode_from_env(decode_target: str) -> str:
-    """Resolve DtoH writeback scheduling: auto -> post_cpu for hybrid, concurrent for offload."""
+    """Resolve DtoH writeback scheduling: auto -> concurrent (overlaps HtoD, CPU GEMV, GPU GEMM, and Attention)."""
     raw = os.environ.get("FREETOKEN_LOW_RAM_EVICT_MODE", "auto").strip().lower()
     if raw not in ("auto", "concurrent", "post_cpu", "sync"):
         raise ValueError(f"FREETOKEN_LOW_RAM_EVICT_MODE={raw!r}: expected auto, concurrent, post_cpu, or sync")
     if raw == "auto":
-        return "post_cpu" if decode_target == "hybrid" else "concurrent"
+        return "concurrent"
     return raw
 
 
 def d2h_engine_from_env() -> str:
-    """Resolve DtoH transfer engine: dma (default, hardware Copy Engine) or sm (fast_index_copy_multi)."""
-    raw = os.environ.get("FREETOKEN_LOW_RAM_D2H_ENGINE", "dma").strip().lower()
+    """Resolve DtoH transfer engine: sm (default, deadlock-free async GPU stream) or dma (experimental)."""
+    raw = os.environ.get("FREETOKEN_LOW_RAM_D2H_ENGINE", "sm").strip().lower()
     if raw not in ("dma", "sm"):
         raise ValueError(f"FREETOKEN_LOW_RAM_D2H_ENGINE={raw!r}: expected dma or sm")
     return raw
@@ -45,7 +45,7 @@ def d2h_engine_from_env() -> str:
 def evict_bpb_from_env() -> int:
     raw = os.environ.get("FREETOKEN_LOW_RAM_EVICT_BPB", "").strip()
     if not raw:
-        return 2
+        return 1
     val = int(raw)
     if val < 1:
         raise ValueError(f"FREETOKEN_LOW_RAM_EVICT_BPB={val} must be >= 1")
@@ -134,8 +134,9 @@ def plan_low_ram(
     if spare_override is not None:
         ring_cap = min(spare_override, exclusive_slots - 1)
     else:
-        want = max(top_k * 2, 16) if decode_target == "hybrid" else max(max_decode_tokens * top_k, top_k * 2, 16)
-        want = min(want, num_experts, 32)
+        # Keep spare ring compact so effective VRAM hit capacity stays close to cache_size.
+        want = max(top_k, 4) if decode_target == "hybrid" else max(min(max_decode_tokens * top_k, 16), top_k, 8)
+        want = min(want, num_experts, 16)
         ring_cap = max(1, min(want, exclusive_slots // 4 if exclusive_slots >= 8 else exclusive_slots - 1))
 
     # Never allocate more exclusive VRAM resident slots than total experts.
@@ -571,6 +572,7 @@ class LowRamDramState:
                 self.dtoh_vram_slots,
                 self.num_dtoh,
                 word=cache._shard_word,
+                programs=max(1, self.evict_bpb),
             )
             return
         if self._aligned_16:

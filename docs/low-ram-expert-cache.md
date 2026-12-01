@@ -97,14 +97,52 @@ Before finalizing the eviction engine and schedule, we measured PCIe bidirection
 
 ### Key Conclusions Driving Our Design
 
-1. **Hardware DMA Copy Engine (`DmaEvictor`) over SM DtoH**:
-   - Every SM-based DtoH kernel (even 1 block of 256 threads with non-temporal `st.global.wt`) degraded concurrent GPU dense compute by **+34% to +65%**, whereas hardware DMA `cudaMemcpyAsync` degraded concurrent dense compute by only **+3.3% (+0.048 ms)** and achieved **17-20% higher full-duplex PCIe aggregate bandwidth**.
-   - `DmaEvictor` drives `cudaMemcpyAsync` on a dedicated non-blocking stream via a lightweight doorbell + `GpuSync` (`cuStreamWaitValue64` on the compute stream), staying 100% CUDA-graph capturable with zero host sync on the compute stream.
-2. **Quiet-Window Scheduling (`post_cpu`) for Hybrid Mode**:
-   - Concurrent DRAM writes from PCIe DtoH slow CPU MoE GEMV by +5.5% to +7.0% on top of HtoD on 1 GPU (and compound sharply when multiple GPUs share a NUMA node) while also slowing HtoD by +22% to +43% due to bidirectional PCIe overhead.
-   - In `--moe-strategy hybrid`, default `post_cpu` scheduling launches DMA DtoH immediately after `executor.decode_sync()` completes--when CPU GEMV and HtoD have both finished and DRAM/PCIe are idle--overlapping the DMA writeback behind the next layer's Attention + Shared Expert + Router, then joining via `cuStreamWaitValue64` right before the next layer's MoE.
-   - In `--moe-strategy offload` (no CPU GEMV), default `concurrent` scheduling launches DMA DtoH at `copy_missing()` to overlap with HtoD (full-duplex) + GPU MoE GEMM + next layer's Attention.
-   - Both `FREETOKEN_LOW_RAM_EVICT_MODE=auto|concurrent|post_cpu|sync` and `FREETOKEN_LOW_RAM_D2H_ENGINE=dma|sm` are exposed for controlled A/B ablations.
+1. **Asynchronous Low-Occupancy SM DtoH Stream (`sm`, `bpb=1`) as Default vs Experimental `DmaEvictor`**:
+   - Microbenchmarks showed hardware DMA `cudaMemcpyAsync` reduces SM contention during dense GPU GEMVs compared to heavy multi-block SM copies, so we implemented both `DmaEvictor` (`low_ram_evict.{cpp,cu}`) and a dedicated non-blocking GPU stream SM evictor (`fast_index_copy_multi_jit` with `blocks_per_bank=1`, plus `shard_copy_scatter` for `--moe-host-pool numa`).
+   - End-to-end model testing revealed two decisive advantages of `sm` (`bpb=1`) as the default engine:
+     - **Deadlock freedom**: `DmaEvictor` holds the compute stream on `cuStreamWaitValue64` while its background thread issues `cudaMemcpyAsync`. If any model or PyTorch op triggers a synchronous pageable D2H (`.item()` / `.tolist()`, as in DeepSeek-V4's sparse attention/compressor), CUDA driver context locking deadlocks the background thread against the stalled compute stream. Pure-GPU `sm` stream eviction uses only CUDA events and is 100% deadlock-free with zero host threads.
+     - **Parity in end-to-end throughput**: With `bpb=1`, SM DtoH uses only 1 CTA per bank (saturating PCIe Gen3 x16 at 13.08 GB/s) and matches or beats `dma` end-to-end on `gpt-oss-20b` (`66.45` vs `66.46 tok/s` bs=4 hybrid; `33.42` vs `32.89 tok/s` bs=4 offload).
+2. **Concurrent Full-Layer Overlap (`concurrent`) Beats Deferred (`post_cpu`) and Synchronous (`sync`)**:
+   - Although microbenchmarks showed ~5.5–7.0% CPU GEMV DRAM write contention during concurrent DtoH, end-to-end testing on both `gpt-oss-20b` and `DeepSeek-V4-Flash` proved that `concurrent` beats `post_cpu` (+9% to +14%) and `sync` (+12% to +45%) in **both** `offload` and `hybrid` modes.
+   - Reason: the non-MoE window (Attention + Shared Expert) is shorter than a full 12.75 MiB PCIe DtoH transfer (~1.02 ms), so deferring DtoH to `post_cpu` exposes unhidden writeback latency on the next layer's `wait_evict()`. Launching DtoH at `copy_missing()` overlaps it across the entire layer (`HtoD + CPU GEMV + GPU MoE GEMM + Attention`), far outweighing the modest DRAM write contention.
+3. **Compact Swap Ring (`K_free`)**:
+   - Sizing the free swap ring compactly (`max(top_k, 4)` for hybrid, `min(max_decode_tokens * top_k, 16)` for offload) preserves effective VRAM cache hit capacity while maintaining zero-stall ring safety.
+   - `FREETOKEN_LOW_RAM_EVICT_MODE=auto|concurrent|post_cpu|sync`, `FREETOKEN_LOW_RAM_D2H_ENGINE=sm|dma`, `FREETOKEN_LOW_RAM_EVICT_BPB`, and `FREETOKEN_LOW_RAM_SPARE_SLOTS` remain available for controlled A/B ablations.
+
+## Single-GPU End-to-End Benchmarks (`l48-1`, 1x NVIDIA L4 23 GiB)
+
+### `openai/gpt-oss-20b` (24x32 = 768 experts, 1x L4, `cache_size=384` / `388`)
+
+All configurations achieved **32/32 exact greedy token parity** with baseline and passed `verify_invariants`.
+
+| Configuration | DRAM Slots | `VmRSS` | Peak `VmHWM` | Prefill | bs=1 Decode | bs=4 Agg Decode |
+|---|---:|---:|---:|---:|---:|---:|
+| `offload` baseline | 768 (100%) | 11.34 GiB | 15.64 GiB | 864.5 ms | 20.78 tok/s | 37.70 tok/s |
+| `offload` low-ram (`sm`, `concurrent`) | 480 (62.5%) | **7.75 GiB (-3.59)** | **12.39 GiB (-3.25)** | **599.7 ms (-31%)** | **32.83 tok/s** | **33.42 tok/s** |
+| `offload` low-ram (`dma`, `concurrent`) | 480 (62.5%) | 7.75 GiB (-3.59) | 12.36 GiB (-3.28) | 594.4 ms (-31%) | 32.33 tok/s | 32.89 tok/s |
+| `offload` low-ram (`dma`, `sync`) | 480 (62.5%) | 7.75 GiB (-3.59) | 12.36 GiB (-3.28) | 593.9 ms (-31%) | 25.70 tok/s | 23.12 tok/s |
+| `hybrid` baseline | 768 (100%) | 11.34 GiB | 15.65 GiB | 909.3 ms | 38.30 tok/s (4.25s tot) | 72.92 tok/s (7.90s tot) |
+| `hybrid` low-ram (`sm`, `concurrent`, `spare=4`) | 452 (58.9%) | **7.41 GiB (-3.93)** | **12.18 GiB (-3.47)** | **581.1 ms (-36%)** | **35.51 tok/s (4.19s tot)** | **66.45 tok/s (8.29s tot)** |
+| `hybrid` low-ram (`dma`, `concurrent`, `spare=4`) | 452 (58.9%) | 7.44 GiB (-3.90) | 12.18 GiB (-3.47) | 578.6 ms (-36%) | 35.87 tok/s (4.15s tot) | 66.46 tok/s (8.29s tot) |
+| `hybrid` low-ram (`dma`, `post_cpu`, `spare=4`) | 452 (58.9%) | 7.43 GiB (-3.91) | 12.21 GiB (-3.44) | 579.3 ms (-36%) | 31.45 tok/s (4.65s tot) | 58.54 tok/s (9.33s tot) |
+| `hybrid` low-ram (`dma`, `sync`, `spare=16`) | 480 (62.5%) | 7.77 GiB (-3.57) | 12.38 GiB (-3.27) | 594.5 ms (-35%) | 28.99 tok/s (5.01s tot) | 52.45 tok/s (10.36s tot) |
+
+Notice that low-ram **cuts prefill latency by 31–36%** (exclusive VRAM hits gather D2D at HBM speed instead of streaming from host DRAM) so end-to-end bs=1 time in hybrid mode (`4.15–4.19 s`) is actually **faster than baseline** (`4.25 s`) while saving **3.9 GiB DRAM**!
+
+### `DeepSeek-V4-Flash` (43x256 = 11,008 experts, 137.06 GiB experts, 1x L4, `cache_size=604`)
+
+`offload` achieved **32/32 exact greedy token parity** with baseline; `hybrid` modes are deterministic across runs and pass `verify_invariants`.
+
+| Configuration | DRAM Slots | `VmRSS` | Peak `VmHWM` | Prefill | bs=1 Total | bs=1 Decode | `miss/L` / `cpu/L` / `evict/L` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `offload` baseline | 11,008 (100%) | 139.18 GiB | 142.57 GiB | 4651 ms | 16.84 s | 5.25 tok/s | 3.086 / 0 / 0 |
+| `offload` low-ram (`sm`, `concurrent`) | 10,692 (97.1%) | **135.15 GiB (-4.03)** | — | **3467 ms (-25.5%)** | 17.92 s | 4.43 tok/s | 3.104 / 0 / 1.722 |
+| `hybrid` baseline | 11,008 (100%) | 139.09 GiB | 142.52 GiB | 3422 ms | 10.37 s | 9.22 tok/s | 2.965 / 2.003 / 0 |
+| `hybrid` low-ram (`sm`, `concurrent`) | 10,672 (96.9%) | **134.88 GiB (-4.21)** | **138.38 GiB (-4.14)** | **3335 ms (-2.5%)** | **10.91 s (+5.2%)** | **8.45 tok/s** | 3.256 / 2.279 / 0.549 |
+| `hybrid` low-ram (`sm`, `post_cpu`) | 10,672 (96.9%) | 134.88 GiB (-4.21) | 138.38 GiB (-4.14) | 3580 ms | 11.84 s (+14.2%) | 7.75 tok/s | 2.616 / 1.676 / 0.501 |
+| `hybrid` low-ram (`sm`, `sync`) | 10,672 (96.9%) | 134.88 GiB (-4.21) | 138.38 GiB (-4.14) | 3560 ms | 12.06 s (+16.4%) | 7.53 tok/s | 3.078 / 2.097 / 0.548 |
+
+On 1x L4 (23 GiB), only 342 of 11,008 DSV4 experts (~3.1%) fit in exclusive VRAM; scaling to 4x and 8x L4 multiplies exclusive VRAM capacity to ~40% and ~80%+ of all routed experts (saving ~50–105+ GiB of host DRAM).
 
 ## Multi-GPU Design (`--tp N`)
 
@@ -118,6 +156,6 @@ Builds directly on PR #952 (`SplitExperts`):
 
 - [x] Milestone 1: Design doc, `low_ram.py`, `low_ram_kernels.py`, `DmaEvictor`, unit tests (9/9 passed on L4)
 - [x] Milestone 2: Engine, CLI, graph runner, and CPU executor integration (single-GPU)
-- [ ] Milestone 3: Single-GPU correctness & performance benchmarks (`gpt-oss-20b` + `DeepSeek-V4-Flash`)
+- [x] Milestone 3: Single-GPU correctness & performance benchmarks (`gpt-oss-20b` + `DeepSeek-V4-Flash`)
 - [ ] Milestone 4: Multi-GPU generalization (`--tp N`, `rank` and `numa` host pools)
 - [ ] Milestone 5: Multi-GPU benchmarks on `l48-1` (`DeepSeek-V4-Flash` `--tp 4` and `--tp 8`)

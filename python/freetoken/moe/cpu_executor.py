@@ -318,6 +318,7 @@ class CpuMoeExecutor:
         }
         # Low-RAM mode addresses a unified [dram_total, ...] DRAM bank by dynamic slot id.
         num_bank_rows = cache.low_ram.dram_total if getattr(cache, "low_ram", None) is not None else self.num_experts
+        self._num_bank_rows = num_bank_rows
         self._ext = _cpu_moe.CpuMoeExecutor(
             num_threads=nthreads,
             num_layers=self.num_layers,
@@ -433,7 +434,7 @@ class CpuMoeExecutor:
 
             def inputs(step):
                 hidden.copy_(((base + step * 7) % 31 - 15) / 64)
-                cpu_ids = ((routes + step) % self.num_experts).int()
+                cpu_ids = ((routes + step) % self._num_bank_rows).int()
                 cpu_ids[step % 3].fill_(-1)
                 cpu_ids[(step + 1) % 3, :, -1] = -1
                 ids.copy_(cpu_ids)
