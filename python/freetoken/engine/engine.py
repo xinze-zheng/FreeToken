@@ -1094,8 +1094,6 @@ class Engine:
             raise ValueError("--moe-low-ram does not support models with mixed expert quant formats")
         if method is None or method.kind is QuantKind.GGUF:
             raise ValueError("--moe-low-ram requires a single non-GGUF safetensors expert format")
-        if self.split_experts is not None:
-            raise NotImplementedError("--moe-low-ram multi-GPU support is being added in the next milestone")
 
         L, E = config.model_config.num_moe_layers, config.model_config.num_experts
         decode_target = config.model_config.decode_target
@@ -1134,6 +1132,13 @@ class Engine:
                 f"--moe-cache-mem {mem_GB(config.moe_cache_mem)} (low-ram) resolved moe_cache_size={size} "
                 f"({per_slot / 2**20:.2f} MiB per slot, prefill_overlap={overlap})"
             )
+        if self.split_experts is not None:
+            # Every TP rank must build an identical LowRamPlan (even when shards or free VRAM differ slightly).
+            sz_t = torch.tensor([int(config.moe_cache_size)], dtype=torch.int64, device="cpu")
+            torch.distributed.all_reduce(sz_t, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
+            synced_size = int(sz_t.item())
+            object.__setattr__(config, "moe_cache_size", synced_size)
+            object.__setattr__(config, "moe_prefill_overlap", config.moe_prefill_overlap and synced_size >= 2 * E)
         _require_offload_cache_size(config.moe_cache_size, E)
 
         max_decode_tokens = max(config.max_running_req, 1) * config.decode_rows_per_req
@@ -1156,26 +1161,40 @@ class Engine:
 
         full_bytes = L * E * per_slot
         dram_bytes = plan.dram_total * per_slot
+        pin_bytes = (
+            self.split_experts.low_ram_pinned_bank_bytes(method, plan)
+            if self.split_experts is not None
+            else dram_bytes
+        )
         logger.info_rank0(
-            f"{plan.describe()} | DRAM experts: {mem_GB(dram_bytes)} vs {mem_GB(full_bytes)} baseline "
+            f"{plan.describe()} | DRAM experts (per rank): {mem_GB(dram_bytes)} vs {mem_GB(full_bytes)} baseline "
             f"(saved {mem_GB(full_bytes - dram_bytes)})"
         )
-        _check_pin_budget(config, reserved=self._host_tables_bytes, bank_bytes=lambda: dram_bytes)
+        _check_pin_budget(
+            config,
+            reserved=self._host_tables_bytes,
+            bank_bytes=lambda: pin_bytes,
+            hint=self.split_experts.pin_hint() if self.split_experts else None,
+        )
 
         try:
             with _weight_load_context():
-                banks, load_result = load_low_ram_expert_banks(
-                    config.model_path,
-                    config.model_config,
-                    method=method,
-                    plan=plan,
-                    device=self.device,
-                    dummy=config.use_dummy_weight,
-                    parallel=expert_parallel,
-                )
+                if self.split_experts is not None:
+                    banks, load_result = self.split_experts.load_low_ram_banks(config, method, plan, self.device)
+                else:
+                    banks, load_result = load_low_ram_expert_banks(
+                        config.model_path,
+                        config.model_config,
+                        method=method,
+                        plan=plan,
+                        device=self.device,
+                        dummy=config.use_dummy_weight,
+                        parallel=expert_parallel,
+                    )
         except PinFailed as exc:
             raise RuntimeError(f"{exc}; {_pin_hint(self._host_tables_bytes)}") from exc
 
+        source_runs = self.split_experts.low_ram_source_runs(method, banks) if self.split_experts is not None else None
         cache = OffloadMoeCache(
             num_layers=L,
             num_experts=E,
@@ -1193,7 +1212,7 @@ class Engine:
             pool_sizes=[plan.cache_size],
             layer_order=config.model_config.moe_layer_order or None,
         )
-        cache.set_low_ram_sources(load_result)
+        cache.set_low_ram_sources(load_result, source_runs=source_runs)
         cache.set_alphas(banks.gate_up_alpha, banks.down_alpha)
         cache.collect_stats = config.moe_collect_stats
         layers = attach_offload_moe_cache(self.model, cache)

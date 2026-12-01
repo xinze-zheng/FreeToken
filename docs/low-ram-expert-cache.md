@@ -148,14 +148,15 @@ On 1x L4 (23 GiB), only 342 of 11,008 DSV4 experts (~3.1%) fit in exclusive VRAM
 
 Builds directly on PR #952 (`SplitExperts`):
 
-- **`--moe-host-pool rank`**: Each TP rank owns a disjoint intermediate slice of width `I / N`, its own GPU VRAM cache, its own NUMA-bound unified DRAM bank of `D_total` rows, and its own `DmaEvictor`. Peak DRAM per NUMA node drops proportionally to total GPU VRAM on that node, and `check_node_memory` checks the reduced DRAM footprint.
-- **`--moe-host-pool numa`**: Ranks sharing a NUMA node share one wide unified DRAM bank (`D_total` wide rows) and one CPU pool. Because all ranks observe identical routing and run identical deterministic LRU ensure kernels, every rank selects the same `(e_in, e_out, d_spare)` and scatters its own disjoint slice via `cudaMemcpy2DAsync` (`DmaEvictor` 2D mode, or Triton `shard_copy_scatter` fallback). Waiting on `evict` before the layer's NCCL `all_reduce` establishes cross-rank visibility of all scattered slices in DRAM before the node's CPU pool can read `e_out` in any later layer.
-- **Single-Pass Wave Loader**: During startup, the checkpoint is still read once across all ranks; DRAM-destined rows pack directly into each bank's reduced `SharedBankArena`, while VRAM-destined rows pass through a small temporary staging `memfd` (at most one layer per wave, unmapped immediately after load) and copy H2D into each rank's GPU VRAM.
+- **`--moe-host-pool rank`**: Each TP rank owns a disjoint intermediate slice of width `I / N`, its own GPU VRAM cache, its own NUMA-bound unified DRAM bank of `D_total` rows, and its own async eviction stream. Peak DRAM per NUMA node drops proportionally to total GPU VRAM on that node, and `check_node_memory` validates the reduced DRAM footprint.
+- **`--moe-host-pool numa`**: Ranks sharing a NUMA node share one wide unified DRAM bank (`D_total` wide rows) and one CPU pool. Because all ranks observe identical routing and run identical deterministic LRU ensure kernels, every rank selects the same `(e_in, e_out, d_spare)` and scatters its own disjoint slice into the shared wide DRAM row via Triton `shard_copy_scatter` (reverse of `shard_copy`, skipping `run_zero` banks so non-owner ranks never overwrite biases). Calling `cache.flush_evict()` before the layer's NCCL `all_reduce` establishes cross-rank visibility of all scattered slices in DRAM before the node's CPU pool can read `e_out` in any later layer.
+- **Single-Pass Wave Loader**: `load_placed_low_ram_expert_banks` reads the checkpoint once across all TP ranks in waves of `world_size` layers; DRAM-destined rows pack directly into each bank's reduced `SharedBankArena`, while VRAM-destined rows pass through a small temporary wave-staging `memfd` (unmapped and closed immediately after wave loading) and copy H2D into each rank's GPU VRAM. All ranks synchronize `moe_cache_size` via `all_reduce(MIN)` before planning so every rank constructs an identical `LowRamPlan`.
+- **Verified in `tests/moe/test_low_ram_multi_gpu.py`**: 8/8 2-GPU tests passing (`rank` + `numa` host pools x `offload` + `hybrid` x `prefill_overlap=False/True`, `concurrent` + `post_cpu`), matching single-GPU reference and passing `verify_invariants`, alongside 55/55 `tests/moe/test_expert_shard.py` and 9/9 `tests/moe/test_low_ram.py` (72/72 total).
 
 ## Milestones and Benchmarks
 
 - [x] Milestone 1: Design doc, `low_ram.py`, `low_ram_kernels.py`, `DmaEvictor`, unit tests (9/9 passed on L4)
 - [x] Milestone 2: Engine, CLI, graph runner, and CPU executor integration (single-GPU)
 - [x] Milestone 3: Single-GPU correctness & performance benchmarks (`gpt-oss-20b` + `DeepSeek-V4-Flash`)
-- [ ] Milestone 4: Multi-GPU generalization (`--tp N`, `rank` and `numa` host pools)
+- [x] Milestone 4: Multi-GPU generalization (`--tp N`, `rank` and `numa` host pools; 72/72 tests passed on 2x L4)
 - [ ] Milestone 5: Multi-GPU benchmarks on `l48-1` (`DeepSeek-V4-Flash` `--tp 4` and `--tp 8`)

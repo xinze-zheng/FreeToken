@@ -321,7 +321,7 @@ class OffloadMoELayer(MoELayer):
             return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
         cache.ensure_experts(self.layer_id, topk_ids)
         cache.copy_missing()
-        return self._expert_gemm(
+        out = self._expert_gemm(
             cache,
             hidden_states,
             topk_weights,
@@ -331,6 +331,10 @@ class OffloadMoELayer(MoELayer):
             alphas=cache.alphas_for_slots(self.layer_id),
             is_prefill=False,
         )
+        if cache.low_ram is not None and cache.source_runs is not None:
+            # Under --moe-host-pool numa, drain each rank's scattered DtoH slice before the layer's NCCL all-reduce.
+            cache.flush_evict()
+        return out
 
     def _decode_hybrid(
         self,
@@ -367,6 +371,8 @@ class OffloadMoELayer(MoELayer):
                 alphas=cache.alphas_for_slots(self.layer_id), is_prefill=False,
             )
             cache.after_hybrid_sync()
+            if cache.low_ram is not None and cache.source_runs is not None:
+                cache.flush_evict()
             return out
         pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
 
@@ -392,6 +398,8 @@ class OffloadMoELayer(MoELayer):
         else:
             out = executor.decode_sync(pending, add_to=gpu_routed)
         cache.after_hybrid_sync()
+        if cache.low_ram is not None and cache.source_runs is not None:
+            cache.flush_evict()
         return out
 
     def _prefill_routed(
