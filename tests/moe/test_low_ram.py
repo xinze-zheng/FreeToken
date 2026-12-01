@@ -535,3 +535,174 @@ def test_low_ram_multi_pool_raw_banks_byte_integrity(prefill_overlap, decode_tar
             for ki in range(TOPK):
                 assert torch.equal(views[0][int(ids[0, ki])].cpu(), gt["gate_up"][l][ki])
     cache.low_ram.verify_invariants(cache)
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+def test_low_ram_gguf_multi_pool_pread_loader(tmp_path, monkeypatch, scaled: bool) -> None:
+    """Real-file multi-pool GGUF low-ram load via os.pread/preadv matches exact file bytes."""
+    import numpy as np
+    from freetoken.layers.quantization.ggml_types import mmq_tail_bytes, row_bytes
+    from freetoken.models.gguf import experts as gguf_experts
+    from freetoken.models.gguf import tensors as gguf_tensors
+    from freetoken.models.gguf.reader import GgufTensorInfo
+    from freetoken.engine.cache_budget import layer_slot_bytes
+    from freetoken.moe.low_ram import plan_low_ram_pools
+    from freetoken.moe.offload_cache import bank_layouts
+    from freetoken.moe.pool_policy import group_layers
+    from freetoken.third_party.gguf.constants import GGMLQuantizationType as QType
+
+    E, H, I, first_layer = 8, 256, 256, 2
+    # 4 MoE layers across 3 distinct pools: Q4_K (split), Q8_0 (fused), Q4_K (shared pool 0), F16 (float cast).
+    # When scaled=True, layer 0 uses NVFP4 with per-expert .scale tensors (exercising gguf_scaled + global role).
+    layer_specs = [
+        (int(QType.NVFP4 if scaled else QType.Q4_K), False),
+        (int(QType.Q8_0), True),
+        (int(QType.NVFP4 if scaled else QType.Q4_K), False),
+        (int(QType.F16), False),
+    ]
+    L = len(layer_specs)
+    rng = np.random.default_rng(1234 if not scaled else 5678)
+    blob_path = str(tmp_path / f"synth_multipool_{'scaled' if scaled else 'plain'}.gguf")
+
+    class _FileInfo(GgufTensorInfo):
+        def data(self) -> np.ndarray:
+            if self.name.endswith(".weight"):
+                raise AssertionError(f"mmap data() must not be touched for weight tensor {self.name}")
+            with open(self.path, "rb") as fh:
+                fh.seek(self.offset)
+                return np.frombuffer(fh.read(self.nbytes), dtype=np.uint8).copy()
+
+    index: dict[str, GgufTensorInfo] = {}
+    gt: dict[str, list[torch.Tensor]] = {"gate_up": [], "down": []}
+    if scaled:
+        gt["global"] = []
+
+    with open(blob_path, "wb") as f:
+        def _write(name: str, raw: np.ndarray, ggml_type: int, ne: tuple[int, ...]) -> None:
+            off = f.tell()
+            raw_u8 = np.ascontiguousarray(raw).view(np.uint8).reshape(-1)
+            f.write(raw_u8.tobytes())
+            index[name] = _FileInfo(name, blob_path, off, int(raw_u8.nbytes), ggml_type, ne, blob_path)
+
+        for l, (qtype, fused_gu) in enumerate(layer_specs):
+            blk = f"blk.{first_layer + l}"
+            is_f16 = qtype == int(QType.F16)
+            if is_f16:
+                g = rng.standard_normal((E, I, H)).astype(np.float16)
+                u = rng.standard_normal((E, I, H)).astype(np.float16)
+                d = rng.standard_normal((E, H, I)).astype(np.float16)
+                _write(f"{blk}.ffn_gate_exps.weight", g, qtype, (H, I, E))
+                _write(f"{blk}.ffn_up_exps.weight", u, qtype, (H, I, E))
+                _write(f"{blk}.ffn_down_exps.weight", d, qtype, (I, H, E))
+                gt["gate_up"].append(torch.from_numpy(np.concatenate([g, u], axis=1)).to(torch.bfloat16))
+                gt["down"].append(torch.from_numpy(d).to(torch.bfloat16))
+            else:
+                rb_h = row_bytes(qtype, H)
+                rb_i = row_bytes(qtype, I)
+                if fused_gu:
+                    gu = rng.integers(0, 256, size=(E, 2 * I, rb_h), dtype=np.uint8)
+                    _write(f"{blk}.ffn_gate_up_exps.weight", gu, qtype, (H, 2 * I, E))
+                    gt["gate_up"].append(torch.from_numpy(gu.copy()))
+                else:
+                    g = rng.integers(0, 256, size=(E, I, rb_h), dtype=np.uint8)
+                    u = rng.integers(0, 256, size=(E, I, rb_h), dtype=np.uint8)
+                    _write(f"{blk}.ffn_gate_exps.weight", g, qtype, (H, I, E))
+                    _write(f"{blk}.ffn_up_exps.weight", u, qtype, (H, I, E))
+                    gt["gate_up"].append(torch.from_numpy(np.concatenate([g, u], axis=1).copy()))
+                d = rng.integers(0, 256, size=(E, H, rb_i), dtype=np.uint8)
+                _write(f"{blk}.ffn_down_exps.weight", d, qtype, (I, H, E))
+                gt["down"].append(torch.from_numpy(d.copy()))
+
+            if scaled:
+                sc = torch.ones((E, 4), dtype=torch.float32)
+                if qtype == int(QType.NVFP4):
+                    for col, part in enumerate(("gate", "up", "down")):
+                        vals = (0.5 + rng.random(E)).astype(np.float32)
+                        _write(f"{blk}.ffn_{part}_exps.scale", vals, int(QType.F32), (E,))
+                        sc[:, col] = torch.from_numpy(vals)
+                gt["global"].append(sc)
+
+    monkeypatch.setattr(gguf_experts, "gguf_tensor_index", lambda _p: index)
+    monkeypatch.setattr(gguf_tensors, "gguf_tensor_index", lambda _p: index)
+
+    qfmt, meta_sources, tags, tails = gguf_experts.inspect_gguf_expert_meta(blob_path, L, first_layer=first_layer)
+    assert qfmt == ("gguf_scaled" if scaled else "gguf")
+    assert len(tags) == L
+    assert tails["gate_up"][0] == mmq_tail_bytes(layer_specs[0][0], H) > 0
+    assert tails["gate_up"][3] == 0
+
+    pool_groups = group_layers("unified", bank_layouts(meta_sources, tags), layer_slot_bytes(meta_sources))
+    assert len(pool_groups) == 3
+    bank_roles = list(meta_sources.keys())
+    bank_row_bytes = [
+        [meta_sources[r][grp[0]][0].numel() * meta_sources[r][grp[0]].element_size() for r in bank_roles]
+        for grp in pool_groups
+    ]
+    bank_pad_bytes = [
+        [max((-(-tails[r][l] // 16) * 16) for l in grp) for r in bank_roles]
+        for grp in pool_groups
+    ]
+    # 3 pools with distinct sizes (pool 0 has 2 layers, pools 1 and 2 have 1 layer each).
+    pool_sizes = [14, 10, 12]
+    plan = plan_low_ram_pools(
+        num_layers=L,
+        num_experts=E,
+        pool_groups=pool_groups,
+        pool_sizes=pool_sizes,
+        bank_row_bytes=bank_row_bytes,
+        bank_pad_bytes=bank_pad_bytes,
+        prefill_overlap=False,
+        top_k=2,
+        max_decode_tokens=1,
+        decode_target="gpu",
+    )
+    assert len(plan.pools) == 3
+    assert plan.pool_of_layer[0] == plan.pool_of_layer[2]
+    assert len(set(plan.pool_of_layer)) == 3
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    banks, lr_res = gguf_experts.load_low_ram_gguf_expert_banks(
+        blob_path, L, first_layer=first_layer, plan=plan, device=device
+    )
+    assert banks.quant_format == qfmt
+    assert lr_res.pool_dram_banks is not None
+
+    # Reconstruct typed per-pool views from lr_res.vram_caches matching OffloadMoeCache._slice_pools.
+    pool_vram_views: list[dict[str, torch.Tensor]] = [{} for _ in range(len(plan.pools))]
+    for k, role in enumerate(bank_roles):
+        slab = lr_res.vram_caches[role]
+        off = 0
+        for p, grp in enumerate(pool_groups):
+            ref = meta_sources[role][grp[0]]
+            row_shape = tuple(ref.shape[1:])
+            nbytes = pool_sizes[p] * bank_row_bytes[p][k]
+            pad = bank_pad_bytes[p][k]
+            pool_vram_views[p][role] = slab[off : off + nbytes].view(ref.dtype).view(pool_sizes[p], *row_shape)
+            off += nbytes + pad
+            if pad > 0:
+                assert int(slab[off - pad : off].sum().item()) == 0, f"non-zero MMQ pad pool={p} role={role}"
+
+    for l in range(L):
+        p = plan.pool_of_layer[l]
+        v_cnt = plan.vram_per_layer[l]
+        v_base = plan.vram_layer_base[l]
+        d_base = plan.dram_layer_base[l]
+        for role in bank_roles:
+            if v_cnt > 0:
+                assert torch.equal(pool_vram_views[p][role][v_base : v_base + v_cnt].cpu(), gt[role][l][:v_cnt]), (
+                    f"VRAM mismatch layer={l} role={role}"
+                )
+            if E - v_cnt > 0:
+                assert torch.equal(lr_res.pool_dram_banks[p][role][d_base : d_base + (E - v_cnt)], gt[role][l][v_cnt:]), (
+                    f"DRAM mismatch layer={l} role={role}"
+                )
+
+    # Also verify dummy=True path initializes global scales to 1.0 and weights to 0 without file reads.
+    _, dummy_res = gguf_experts.load_low_ram_gguf_expert_banks(
+        blob_path, L, first_layer=first_layer, plan=plan, device=torch.device("cpu"), dummy=True
+    )
+    if scaled:
+        for p in range(len(plan.pools)):
+            dr = plan.pools[p].dram_resident
+            if dr > 0:
+                assert torch.all(dummy_res.pool_dram_banks[p]["global"][:dr] == 1.0)

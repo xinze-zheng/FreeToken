@@ -161,7 +161,7 @@ def _tp2_low_ram_worker(
 
 @pytest.fixture(scope="module")
 def single_gpu_reference():
-    from freetoken.core import Context, set_global_ctx
+    from freetoken.core import Context, get_global_ctx, set_global_ctx
     from freetoken.distributed import set_tp_info
     from freetoken.distributed.info import get_tp_info
     from freetoken.layers.moe import OffloadMoELayer
@@ -174,8 +174,11 @@ def single_gpu_reference():
         get_tp_info()
     except RuntimeError:
         set_tp_info(0, 1)
-    ctx = Context(page_size=1)
-    set_global_ctx(ctx)
+    try:
+        ctx = get_global_ctx()
+    except AssertionError:
+        ctx = Context(page_size=1)
+        set_global_ctx(ctx)
     qcfg = QuantConfig.from_hf(
         {"quantization_config": {"quant_method": "fp8", "expert_dtype": "fp4", "weight_block_size": [128, 128]}}
     )
@@ -370,7 +373,7 @@ def _tp2_nvfp4_worker(rank: int, store_path: str, pool_mode: str, strategy: str,
 
 @pytest.fixture(scope="module")
 def single_gpu_nvfp4_reference():
-    from freetoken.core import Context, set_global_ctx
+    from freetoken.core import Context, get_global_ctx, set_global_ctx
     from freetoken.distributed import set_tp_info
     from freetoken.distributed.info import get_tp_info
     from freetoken.layers.moe import OffloadMoELayer
@@ -382,8 +385,11 @@ def single_gpu_nvfp4_reference():
         get_tp_info()
     except RuntimeError:
         set_tp_info(0, 1)
-    ctx = Context(page_size=1)
-    set_global_ctx(ctx)
+    try:
+        ctx = get_global_ctx()
+    except AssertionError:
+        ctx = Context(page_size=1)
+        set_global_ctx(ctx)
     qcfg = _nvfp4_qcfg()
     layers = [
         OffloadMoELayer(

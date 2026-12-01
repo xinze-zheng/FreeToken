@@ -232,6 +232,42 @@ def inspect_gguf_expert_meta(
     return quant_format, meta_sources, tags, tails
 
 
+def _pread_into(fd: int, dst_bytes: memoryview, file_offset: int) -> None:
+    """Read dst_bytes.nbytes directly from fd@file_offset without faulting mmap PTEs into VmRSS."""
+    total = dst_bytes.nbytes
+    pos = 0
+    # Linux pread caps a single read below 2 GiB; stream in 64 MiB chunks.
+    chunk_max = 64 << 20
+    has_preadv = hasattr(os, "preadv")
+    while pos < total:
+        n = min(chunk_max, total - pos)
+        if has_preadv:
+            got = os.preadv(fd, [dst_bytes[pos : pos + n]], file_offset + pos)
+            if got == 0:
+                raise EOFError(f"unexpected EOF in GGUF preadv at offset {file_offset + pos} ({pos}/{total} bytes)")
+        else:
+            data = os.pread(fd, n, file_offset + pos)
+            if not data:
+                raise EOFError(f"unexpected EOF in GGUF pread at offset {file_offset + pos} ({pos}/{total} bytes)")
+            got = len(data)
+            dst_bytes[pos : pos + got] = data
+        pos += got
+
+
+def _pread_tensor(fd: int, info: GgufTensorInfo, e_start: int, e_count: int, raw_dtype: torch.dtype, target_dtype: torch.dtype) -> torch.Tensor:
+    """Read experts [e_start, e_start + e_count) of a GGUF expert tensor via pread into a small host buffer."""
+    k, rows, experts = info.ne
+    exp_nbytes = info.nbytes // experts
+    nbytes = e_count * exp_nbytes
+    buf = torch.empty(nbytes, dtype=torch.uint8)
+    _pread_into(fd, memoryview(buf.numpy()), info.offset + e_start * exp_nbytes)
+    if raw_dtype is torch.uint8:
+        t = buf.view(e_count, rows, exp_nbytes // rows)
+    else:
+        t = buf.view(raw_dtype).view(e_count, rows, k)
+    return t if t.dtype == target_dtype else t.to(target_dtype)
+
+
 def load_low_ram_gguf_expert_banks(
     model_path: str,
     num_layers: int,
@@ -284,70 +320,128 @@ def load_low_ram_gguf_expert_banks(
     index = gguf_tensor_index(model_path)
     scaled = "global" in bank_roles
     biased = "gate_up_bias" in bank_roles
+    fds: dict[str, int] = {}
 
-    for layer in range(num_layers):
-        p = plan.pool_of_layer[layer]
-        v_cnt = plan.vram_per_layer[layer]
-        v_base = plan.vram_layer_base[layer]
-        d_base = plan.dram_layer_base[layer]
-        d_cnt = E - v_cnt
+    def _get_fd(path: str) -> int:
+        fd = fds.get(path)
+        if fd is None:
+            fd = os.open(path, os.O_RDONLY)
+            fds[path] = fd
+        return fd
 
-        if dummy:
-            for role in bank_roles:
-                if role == "global":
-                    if v_cnt > 0:
-                        vram_pool_views[p][role][v_base : v_base + v_cnt].fill_(1.0)
-                    if d_cnt > 0:
-                        pool_dram_banks[p][role][d_base : d_base + d_cnt].fill_(1.0)
-                else:
-                    if v_cnt > 0:
-                        vram_pool_views[p][role][v_base : v_base + v_cnt].zero_()
-                    if d_cnt > 0:
-                        pool_dram_banks[p][role][d_base : d_base + d_cnt].zero_()
-            continue
+    try:
+        for layer in range(num_layers):
+            p = plan.pool_of_layer[layer]
+            v_cnt = plan.vram_per_layer[layer]
+            v_base = plan.vram_layer_base[layer]
+            d_base = plan.dram_layer_base[layer]
+            d_cnt = E - v_cnt
 
-        blk = f"blk.{first_layer + layer}"
-        down = index[f"{blk}.ffn_down_exps.weight"]
-        if f"{blk}.ffn_gate_up_exps.weight" in index:
-            parts = [index[f"{blk}.ffn_gate_up_exps.weight"]]
-        else:
-            parts = [index[f"{blk}.ffn_gate_exps.weight"], index[f"{blk}.ffn_up_exps.weight"]]
+            if dummy:
+                for role in bank_roles:
+                    if role == "global":
+                        if v_cnt > 0:
+                            vram_pool_views[p][role][v_base : v_base + v_cnt].fill_(1.0)
+                        if d_cnt > 0:
+                            pool_dram_banks[p][role][d_base : d_base + d_cnt].fill_(1.0)
+                    else:
+                        if v_cnt > 0:
+                            vram_pool_views[p][role][v_base : v_base + v_cnt].zero_()
+                        if d_cnt > 0:
+                            pool_dram_banks[p][role][d_base : d_base + d_cnt].zero_()
+                continue
 
-        rows = [_expert_rows(info) for info in parts]
-        d = _expert_rows(down)
-        start = 0
-        for r in rows:
-            span = r.shape[1]
-            if v_cnt > 0:
-                vram_pool_views[p]["gate_up"][v_base : v_base + v_cnt, start : start + span].copy_(r[:v_cnt])
-            if d_cnt > 0:
-                pool_dram_banks[p]["gate_up"][d_base : d_base + d_cnt, start : start + span].copy_(r[v_cnt:])
-            start += span
-        if v_cnt > 0:
-            vram_pool_views[p]["down"][v_base : v_base + v_cnt].copy_(d[:v_cnt])
-        if d_cnt > 0:
-            pool_dram_banks[p]["down"][d_base : d_base + d_cnt].copy_(d[v_cnt:])
+            blk = f"blk.{first_layer + layer}"
+            down = index[f"{blk}.ffn_down_exps.weight"]
+            if f"{blk}.ffn_gate_up_exps.weight" in index:
+                parts = [index[f"{blk}.ffn_gate_up_exps.weight"]]
+            else:
+                parts = [index[f"{blk}.ffn_gate_exps.weight"], index[f"{blk}.ffn_up_exps.weight"]]
 
-        if scaled:
-            sc = _expert_scales(parts, down, E)
-            if v_cnt > 0:
-                vram_pool_views[p]["global"][v_base : v_base + v_cnt].copy_(sc[:v_cnt])
-            if d_cnt > 0:
-                pool_dram_banks[p]["global"][d_base : d_base + d_cnt].copy_(sc[v_cnt:])
+            gu_target_dt = pool_dram_banks[p]["gate_up"].dtype
+            dn_target_dt = pool_dram_banks[p]["down"].dtype
+            gu_raw_dt = float_dtype(parts[0].ggml_type) or torch.uint8
+            dn_raw_dt = float_dtype(down.ggml_type) or torch.uint8
 
-        if biased:
-            gate_b, up_b, down_b = (
-                float_tensor(index[f"{blk}.ffn_{q}_exps.bias"]).to(torch.bfloat16) for q in ("gate", "up", "down")
-            )
-            gate_up_bias = torch.cat([gate_b, up_b], dim=1)
-            for role, rows_bias in (("gate_up_bias", gate_up_bias), ("down_bias", down_b)):
+            # Stream via os.pread (zero mmap PTE bloat in VmRSS/VmHWM) + drop OS page cache per tensor.
+            start = 0
+            for info in parts:
+                fd = _get_fd(info.path)
+                span = info.ne[1]
+                exp_nbytes = info.nbytes // E
                 if v_cnt > 0:
-                    vram_pool_views[p][role][v_base : v_base + v_cnt].copy_(rows_bias[:v_cnt])
+                    v_chunk = _pread_tensor(fd, info, 0, v_cnt, gu_raw_dt, gu_target_dt)
+                    vram_pool_views[p]["gate_up"][v_base : v_base + v_cnt, start : start + span].copy_(v_chunk)
+                    del v_chunk
                 if d_cnt > 0:
-                    pool_dram_banks[p][role][d_base : d_base + d_cnt].copy_(rows_bias[v_cnt:])
+                    if len(parts) == 1 and gu_raw_dt == gu_target_dt:
+                        dst_view = memoryview(
+                            pool_dram_banks[p]["gate_up"][d_base : d_base + d_cnt].view(torch.uint8).numpy().reshape(-1)
+                        )
+                        assert dst_view.nbytes == d_cnt * exp_nbytes, (
+                            f"gate_up DRAM slice size mismatch: {dst_view.nbytes} != {d_cnt * exp_nbytes}"
+                        )
+                        _pread_into(fd, dst_view, info.offset + v_cnt * exp_nbytes)
+                    else:
+                        step_e = max(1, (64 << 20) // max(1, exp_nbytes))
+                        for c0 in range(0, d_cnt, step_e):
+                            c1 = min(d_cnt, c0 + step_e)
+                            d_chunk = _pread_tensor(fd, info, v_cnt + c0, c1 - c0, gu_raw_dt, gu_target_dt)
+                            pool_dram_banks[p]["gate_up"][d_base + c0 : d_base + c1, start : start + span].copy_(d_chunk)
+                            del d_chunk
+                start += span
+                try:
+                    os.posix_fadvise(fd, info.offset, info.nbytes, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
 
-        for info in (*parts, down):
-            _drop_page_cache(info)
+            fd_dn = _get_fd(down.path)
+            dn_exp_nbytes = down.nbytes // E
+            if v_cnt > 0:
+                v_dn = _pread_tensor(fd_dn, down, 0, v_cnt, dn_raw_dt, dn_target_dt)
+                vram_pool_views[p]["down"][v_base : v_base + v_cnt].copy_(v_dn)
+                del v_dn
+            if d_cnt > 0:
+                if dn_raw_dt == dn_target_dt:
+                    dst_view = memoryview(
+                        pool_dram_banks[p]["down"][d_base : d_base + d_cnt].view(torch.uint8).numpy().reshape(-1)
+                    )
+                    assert dst_view.nbytes == d_cnt * dn_exp_nbytes, (
+                        f"down DRAM slice size mismatch: {dst_view.nbytes} != {d_cnt * dn_exp_nbytes}"
+                    )
+                    _pread_into(fd_dn, dst_view, down.offset + v_cnt * dn_exp_nbytes)
+                else:
+                    step_e = max(1, (64 << 20) // max(1, dn_exp_nbytes))
+                    for c0 in range(0, d_cnt, step_e):
+                        c1 = min(d_cnt, c0 + step_e)
+                        d_chunk = _pread_tensor(fd_dn, down, v_cnt + c0, c1 - c0, dn_raw_dt, dn_target_dt)
+                        pool_dram_banks[p]["down"][d_base + c0 : d_base + c1].copy_(d_chunk)
+                        del d_chunk
+            try:
+                os.posix_fadvise(fd_dn, down.offset, down.nbytes, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+
+            if scaled:
+                sc = _expert_scales(parts, down, E)
+                if v_cnt > 0:
+                    vram_pool_views[p]["global"][v_base : v_base + v_cnt].copy_(sc[:v_cnt])
+                if d_cnt > 0:
+                    pool_dram_banks[p]["global"][d_base : d_base + d_cnt].copy_(sc[v_cnt:])
+
+            if biased:
+                gate_b, up_b, down_b = (
+                    float_tensor(index[f"{blk}.ffn_{q}_exps.bias"]).to(torch.bfloat16) for q in ("gate", "up", "down")
+                )
+                gate_up_bias = torch.cat([gate_b, up_b], dim=1)
+                for role, rows_bias in (("gate_up_bias", gate_up_bias), ("down_bias", down_b)):
+                    if v_cnt > 0:
+                        vram_pool_views[p][role][v_base : v_base + v_cnt].copy_(rows_bias[:v_cnt])
+                    if d_cnt > 0:
+                        pool_dram_banks[p][role][d_base : d_base + d_cnt].copy_(rows_bias[v_cnt:])
+    finally:
+        for fd in fds.values():
+            os.close(fd)
 
     if torch.cuda.is_available() and all_hb:
         pin_banks(all_hb)
