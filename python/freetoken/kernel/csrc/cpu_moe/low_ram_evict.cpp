@@ -146,6 +146,16 @@ class DmaEvictor {
 
   int64_t served() const { return served_.load(std::memory_order_relaxed); }
 
+  std::tuple<int64_t, int64_t, int64_t, int64_t, int> debug_state() const {
+    return {
+        served_.load(std::memory_order_relaxed),
+        *reinterpret_cast<const volatile int64_t*>(sync_->ready_word()),
+        *reinterpret_cast<const volatile int64_t*>(sync_->done_word()),
+        *count_,
+        stage_.load(std::memory_order_relaxed),
+    };
+  }
+
   void poison() {
     if (sync_) sync_->cpu_done();
   }
@@ -163,6 +173,7 @@ class DmaEvictor {
     int64_t n = *count_;
     n = std::max<int64_t>(0, std::min<int64_t>(n, static_cast<int64_t>(max_rows_)));
     if (n <= 0) return;
+    stage_.store(1, std::memory_order_relaxed);
     for (int64_t i = 0; i < n; ++i) {
       const int64_t v = static_cast<int64_t>(vram_slots_[i]);
       const int64_t d = static_cast<int64_t>(dram_slots_[i]);
@@ -185,7 +196,9 @@ class DmaEvictor {
         }
       }
     }
+    stage_.store(2, std::memory_order_relaxed);
     const cudaError_t sync_rc = cudaStreamSynchronize(evict_stream_);
+    stage_.store(3, std::memory_order_relaxed);
     if (sync_rc != cudaSuccess) {
       set_error(std::string("low-ram evictor: stream sync failed: ") + cudaGetErrorString(sync_rc));
     }
@@ -206,6 +219,7 @@ class DmaEvictor {
       if (task != 0) {
         if (!has_error_.load(std::memory_order_relaxed)) run_dma();
         sync_->cpu_done();
+        stage_.store(0, std::memory_order_relaxed);
         served_.fetch_add(1, std::memory_order_relaxed);
         last_active = evict_clock::now();
         empty_polls = 0;
@@ -241,6 +255,7 @@ class DmaEvictor {
   std::thread coord_;
   std::atomic<bool> stop_{false};
   std::atomic<int64_t> served_{0};
+  std::atomic<int> stage_{0};
   std::atomic<bool> has_error_{false};
   mutable std::mutex err_mtx_;
   std::string error_msg_;
@@ -263,6 +278,7 @@ void bind_low_ram_evict(pybind11::module_& m) {
       .def("wait", &DmaEvictor::wait, py::arg("stream"))
       .def("raise_if_error", &DmaEvictor::raise_if_error)
       .def("served", &DmaEvictor::served)
+      .def("debug_state", &DmaEvictor::debug_state)
       .def("poison", &DmaEvictor::poison);
 }
 

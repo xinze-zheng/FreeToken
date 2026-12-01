@@ -1057,6 +1057,9 @@ class OffloadMoeCache:
     def begin_prefill(self) -> None:
         if self.low_ram is not None:
             self.low_ram.flush_evict(self)
+            if self.device.type == "cuda":
+                # Drain in-flight DMA evictions before pageable D2H ops (e.g. boolean indexing in invalidation).
+                torch.cuda.current_stream(self.device).synchronize()
         if not self.prefill_overlap:
             return
         self._prefill_buffer_layer = [None, None]
@@ -1445,6 +1448,9 @@ class OffloadMoeCache:
         """
 
     def decode_miss_stats(self) -> dict:
+        if self.low_ram is not None and self.device.type == "cuda":
+            # Avoid synchronous pageable D2H (.item) while a DMA-evicting graph is in flight on the stream.
+            torch.cuda.current_stream(self.device).synchronize()
         if self.decode_target == "hybrid":
             active = int(self.stat_active.item())
             missing = int(self.stat_missing.item())
@@ -1473,6 +1479,8 @@ class OffloadMoeCache:
 
     def decode_stats_line(self) -> str | None:
         """Decode stats since the last call by layer group (pinned, locked with slots, CPU-only), as one log line; zeroes the counters."""
+        if self.low_ram is not None and self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
         if self.decode_target == "hybrid":
             rows = torch.stack([self.stat_steps_layer, self.stat_active_layer, self.stat_missing_layer, self.stat_fetched_layer], 1).tolist()
         else:
@@ -1501,6 +1509,8 @@ class OffloadMoeCache:
         lists indexed by MoE-layer id: missing/active experts per step and the realized
         miss_rate (missing/active) -- i.e. how cacheable each layer's routing actually was
         under the running LRU. Reads device tensors once (no per-step host sync)."""
+        if self.low_ram is not None and self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
         if self.decode_target == "hybrid":
             steps = self.stat_steps_layer.tolist()
             missing = self.stat_missing_layer.tolist()

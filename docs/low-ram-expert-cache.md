@@ -117,7 +117,7 @@ Builds directly on PR #952 (`SplitExperts`):
 ## Milestones and Benchmarks
 
 - [x] Milestone 1: Design doc, `low_ram.py`, `low_ram_kernels.py`, `DmaEvictor`, unit tests (9/9 passed on L4)
-- [ ] Milestone 2: Engine, CLI, graph runner, and CPU executor integration (single-GPU)
+- [x] Milestone 2: Engine, CLI, graph runner, and CPU executor integration (single-GPU)
 - [ ] Milestone 3: Single-GPU correctness & performance benchmarks (`gpt-oss-20b` + `DeepSeek-V4-Flash`)
 - [ ] Milestone 4: Multi-GPU generalization (`--tp N`, `rank` and `numa` host pools)
 - [ ] Milestone 5: Multi-GPU benchmarks on `l48-1` (`DeepSeek-V4-Flash` `--tp 4` and `--tp 8`)

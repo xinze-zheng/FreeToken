@@ -287,6 +287,78 @@ def build_low_ram_expert_banks(
     return banks, result
 
 
+def _low_ram_fits_parallel(model_path: str, dram_ratio: float, readers: int = 1) -> bool:
+    """Best-effort check whether free RAM fits the reduced DRAM banks plus one shard per reader."""
+    avail = None
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) * 1024
+                    break
+    except OSError:
+        pass
+    if avail is None:
+        return True
+    try:
+        from freetoken.models.loader import iter_weight_files
+
+        sizes = [os.path.getsize(p) for p in iter_weight_files(model_path)]
+    except Exception:  # noqa: BLE001
+        return True
+    if not sizes:
+        return True
+    return avail > int(sum(sizes) * dram_ratio) + readers * max(sizes)
+
+
+def load_low_ram_expert_banks(
+    model_path: str,
+    model_config,
+    *,
+    method,
+    plan: LowRamPlan,
+    device: torch.device,
+    dummy: bool = False,
+    parallel: bool | None = None,
+    workers: int = 8,
+    chunk: int = 8 << 20,
+):
+    """Load a raw checkpoint directly into exclusive GPU VRAM and reduced unified DRAM banks."""
+    from freetoken.checkpoint.ftw import is_ftw_checkpoint
+    from freetoken.moe.expert_banks import _PARALLEL_READER_SUPPORTED
+    from freetoken.moe.expert_pieces import iter_expert_pieces
+
+    if model_path and is_ftw_checkpoint(model_path) and not dummy:
+        raise ValueError(
+            "--moe-low-ram does not support FTW checkpoints yet; serve the raw safetensors checkpoint instead"
+        )
+    if dummy:
+        return build_low_ram_expert_banks(method, plan, None, device=device, dummy=True)
+
+    if parallel and not _PARALLEL_READER_SUPPORTED:
+        logger.warning_rank0("low-ram expert banks: O_DIRECT/preadv unsupported -> serial build")
+        parallel = False
+    if parallel is None:
+        from freetoken.models.weight import experts_scattered
+
+        parallel = _PARALLEL_READER_SUPPORTED and experts_scattered(model_path)
+        if parallel and not _low_ram_fits_parallel(model_path, plan.dram_ratio):
+            logger.warning_rank0(
+                "low-ram expert banks: low free RAM -> serial build (override with --expert-load parallel)"
+            )
+            parallel = False
+    logger.info_rank0(f"low-ram expert banks: {'parallel' if parallel else 'serial'} streaming load")
+    try:
+        pieces = iter_expert_pieces(model_path, model_config, method.kind, parallel=parallel, workers=workers, chunk=chunk)
+        return build_low_ram_expert_banks(method, plan, pieces, device=device, dummy=False)
+    except NotImplementedError as exc:
+        if not parallel:
+            raise
+        logger.warning_rank0(f"low-ram parallel reader unavailable ({exc}); falling back to serial build")
+        pieces = iter_expert_pieces(model_path, model_config, method.kind, parallel=False, workers=workers, chunk=chunk)
+        return build_low_ram_expert_banks(method, plan, pieces, device=device, dummy=False)
+
+
 class LowRamDramState:
     """Runtime state for an exclusive DRAM+VRAM OffloadMoeCache."""
 
@@ -587,6 +659,7 @@ __all__ = [
     "LowRamLoadResult",
     "LowRamPlan",
     "build_low_ram_expert_banks",
+    "load_low_ram_expert_banks",
     "d2h_engine_from_env",
     "evict_bpb_from_env",
     "evict_mode_from_env",

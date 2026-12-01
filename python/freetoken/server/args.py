@@ -1002,6 +1002,18 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--moe-low-ram",
+        action="store_true",
+        dest="moe_low_ram",
+        default=ServerArgs.moe_low_ram,
+        help=(
+            "Opt-in exclusive DRAM+VRAM expert cache: evict VRAM-resident experts from host DRAM "
+            "and write back evicted VRAM experts asynchronously over DMA so the model serves whenever "
+            "DRAM + VRAM exceeds routed expert size (supports --moe-strategy offload and hybrid)."
+        ),
+    )
+
+    parser.add_argument(
         "--speculative-algorithm",
         "--spec-algo",
         type=str,

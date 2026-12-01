@@ -69,6 +69,9 @@ class EngineConfig:
     # (cudaMemcpyBatchAsync) or HIP (hipMemcpyBatchAsync);
     # no-op unless moe_cache_size > 2 * num_experts.
     moe_prefill_hit_d2d: bool = False
+    # Opt-in exclusive DRAM+VRAM expert cache: experts resident in exclusive VRAM are evicted
+    # from DRAM so a model fits whenever DRAM + VRAM > expert size.
+    moe_low_ram: bool = False
     moe_collect_stats: bool = False  # capture decode miss-rate counters into the cuda graph
     # CPU MoE backend (--moe-strategy cpu): number of CPU worker threads computing
     # the decode experts. 0 = auto (physical cores). Ignored by other backends.
