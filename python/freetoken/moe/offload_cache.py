@@ -620,8 +620,10 @@ class OffloadMoeCache:
         from freetoken.moe.low_ram import LowRamDramState
 
         plan = load_result.plan
-        assert len(self.pool_sizes) == 1, "--moe-low-ram requires a single unified slot pool"
         assert self.cache_size == plan.cache_size, (self.cache_size, plan.cache_size)
+        assert list(self.pool_sizes) == [pp.cache_size for pp in plan.pools], (
+            self.pool_sizes, [pp.cache_size for pp in plan.pools]
+        )
         self.prefill_overlap = plan.prefill_overlap
         self._unpinned_layers = frozenset()
         self.layer_residency = [HostResidency.PINNED.value] * self.num_layers
@@ -631,27 +633,75 @@ class OffloadMoeCache:
             self.source_runs = {name: runs[canonical_role(name)] for name in self.bank_schema}
 
         vram_by_role = {canonical_role(k): v for k, v in load_result.vram_caches.items()}
-        dram_by_role = {canonical_role(k): v for k, v in load_result.dram_banks.items()}
+        pool_dram_raw = load_result.pool_dram_banks or [load_result.dram_banks]
+        pool_dram_by_role = [{canonical_role(k): v for k, v in db.items()} for db in pool_dram_raw]
         for name in self.bank_schema:
             role = canonical_role(name)
             self.bank_caches[name] = vram_by_role[role]
-            self.bank_sources[name] = [dram_by_role[role]] * self.num_layers
+            self.bank_sources[name] = [pool_dram_by_role[self.pool_of_layer[l]][role] for l in range(self.num_layers)]
         self.banks = [(self.bank_sources[n], self.bank_caches[n]) for n in self.bank_schema]
-        layout_tuple = tuple((self.bank_caches[n].dtype, tuple(self.bank_caches[n].shape[1:])) for n in self.bank_schema)
-        self.layouts = [layout_tuple]
-        self.layer_layout = [0] * self.num_layers
-        self._pad_bytes = [[0] * len(self.bank_schema)]
-        self._raw_banks = False
-        self._row_bytes = [[math.prod(shape) * dtype.itemsize for dtype, shape in layout_tuple]]
-        self._stage_bytes = [self.num_experts * r for r in self._row_bytes[0]]
+
+        if self.source_runs is not None:
+            layout_sources = {
+                name: [
+                    torch.empty((self.num_experts, *self.layout[name].shape), dtype=self.layout[name].dtype, device="meta")
+                ] * self.num_layers
+                for name in self.bank_schema
+            }
+        else:
+            layout_sources = self.bank_sources
+        keys = bank_layouts(layout_sources, load_result.layer_tags)
+        unique = list(dict.fromkeys(keys))
+        self.layouts = [banks for _, banks in unique]
+        self.layer_layout = [unique.index(key) for key in keys]
+        for p in range(len(self.pool_sizes)):
+            mixed = {self.layer_layout[l] for l, q in enumerate(self.pool_of_layer) if q == p}
+            assert len(mixed) == 1, f"slot pool {p} holds layers of {len(mixed)} layouts; a pool needs one"
+        self._pad_bytes = [[0] * len(self.bank_schema) for _ in self.layouts]
+        if load_result.row_tail_bytes is not None:
+            tails = {canonical_role(name): per_layer for name, per_layer in load_result.row_tail_bytes.items()}
+            for k, name in enumerate(self.bank_schema):
+                for layer_id, tail in enumerate(tails[canonical_role(name)]):
+                    g = self.layer_layout[layer_id]
+                    self._pad_bytes[g][k] = max(self._pad_bytes[g][k], -(-tail // 16) * 16)
+        self._raw_banks = len(set(self.layouts)) > 1 or any(map(any, self._pad_bytes))
+        self._row_bytes = [[math.prod(shape) * dtype.itemsize for dtype, shape in layout] for layout in self.layouts]
+        if self._raw_banks:
+            assert all(r % 16 == 0 for rows in self._row_bytes for r in rows), self._row_bytes
+            for k, name in enumerate(self.bank_schema):
+                want = self._bank_bytes(k, self.pool_sizes)
+                got = self.bank_caches[name].numel() * self.bank_caches[name].element_size()
+                assert got == want, (name, got, want)
+        self._stage_bytes = [
+            self.num_experts * max(rows[k] for rows in self._row_bytes) + max(pads[k] for pads in self._pad_bytes)
+            for k in range(len(self.bank_schema))
+        ]
+        assert self._stage_fits(2 if self.prefill_overlap else 1), (
+            f"low-ram VRAM slab cannot fit {'2' if self.prefill_overlap else '1'} prefill staging buffer(s)"
+        )
         self._slice_pools()
+
+        # Safety invariant: prefill invalidation must NEVER touch an exclusive VRAM slot (local_slot >= stage_slots_p).
+        n_stage = 2 if self.prefill_overlap else 1
+        for b in range(n_stage):
+            inv = self._inval[b]
+            idxs = range(inv.start, inv.stop) if isinstance(inv, slice) else inv.cpu().tolist()
+            for g_slot in idxs:
+                for p, base in enumerate(self.pool_bases):
+                    if base <= g_slot < base + self.pool_sizes[p]:
+                        local_slot = g_slot - base
+                        assert local_slot < plan.pools[p].stage_slots, (
+                            f"prefill buffer {b} invalidates exclusive slot {local_slot} >= S_{p}={plan.pools[p].stage_slots} in pool {p}"
+                        )
+                        break
+
         self._copy_blocks_per_bank = default_blocks_per_bank(self.device)
         if self.prefill_overlap:
             self._init_prefill_overlap_buffers()
         self.low_ram = LowRamDramState(
             self,
             plan,
-            load_result.dram_banks,
+            pool_dram_raw,
             decode_target=self.decode_target,
             source_runs=self.source_runs,
             evict_mode=evict_mode,
@@ -1132,42 +1182,45 @@ class OffloadMoeCache:
         from freetoken.moe.low_ram_kernels import prefill_partition_low_ram
 
         lr = self.low_ram
+        ps = lr.pools[self.pool_of_layer[layer_id]]
         prefill_partition_low_ram(self, layer_id)
         d2d_bpb = 16 if overlap else 64
-        if lr._aligned_16:
-            fast_index_copy_multi_jit(
-                lr.stage_dev_ptrs[buffer_id],
-                lr.vram_dev_ptrs,
-                lr.feat_bytes,
-                lr.prefill_vram_dst,
-                lr.prefill_vram_src,
-                lr.prefill_vram_num,
-                blocks_per_bank=d2d_bpb,
-            )
-        else:
-            from freetoken.kernel import fast_index_copy_jit
+        if ps.plan.vram_resident > 0:
+            if ps._aligned_16:
+                fast_index_copy_multi_jit(
+                    ps.stage_dev_ptrs[buffer_id],
+                    ps.vram_dev_ptrs,
+                    ps.feat_bytes,
+                    lr.prefill_vram_dst,
+                    lr.prefill_vram_src,
+                    lr.prefill_vram_num,
+                    blocks_per_bank=d2d_bpb,
+                )
+            else:
+                from freetoken.kernel import fast_index_copy_jit
 
-            for view, vram_t in zip(self.stage_views(layer_id, buffer_id), lr.vram_tensors):
-                if vram_t.numel() == 0:
-                    continue
-                fast_index_copy_jit(view, lr.prefill_vram_dst, vram_t, lr.prefill_vram_src, lr.prefill_vram_num)
+                st_views = self.stage_views(layer_id, buffer_id)
+                for k, vram_t in zip(ps.active_bank_ids, ps.vram_tensors):
+                    if vram_t.numel() == 0:
+                        continue
+                    fast_index_copy_jit(st_views[k], lr.prefill_vram_dst, vram_t, lr.prefill_vram_src, lr.prefill_vram_num)
         if self.source_runs is not None:
             from freetoken.kernel.triton.shard_copy import shard_copy
 
             shard_copy(
-                lr.stage_dev_ptrs[buffer_id],
-                lr.dram_dev_ptrs,
+                ps.stage_dev_ptrs[buffer_id],
+                ps.dram_dev_ptrs,
                 self._shard_runs,
                 lr.prefill_dram_dst,
                 lr.prefill_dram_src,
                 lr.prefill_dram_num,
                 word=self._shard_word,
             )
-        elif lr._aligned_16:
+        elif ps._aligned_16:
             fast_index_copy_multi_jit(
-                lr.stage_dev_ptrs[buffer_id],
-                lr.dram_dev_ptrs,
-                lr.feat_bytes,
+                ps.stage_dev_ptrs[buffer_id],
+                ps.dram_dev_ptrs,
+                ps.feat_bytes,
                 lr.prefill_dram_dst,
                 lr.prefill_dram_src,
                 lr.prefill_dram_num,
@@ -1176,10 +1229,11 @@ class OffloadMoeCache:
         else:
             from freetoken.kernel import fast_index_copy_jit
 
-            for view, dram_t in zip(self.stage_views(layer_id, buffer_id), lr.dram_tensors):
+            st_views = self.stage_views(layer_id, buffer_id)
+            for k, dram_t in zip(ps.active_bank_ids, ps.dram_tensors):
                 if dram_t.numel() == 0:
                     continue
-                fast_index_copy_jit(view, lr.prefill_dram_dst, dram_t, lr.prefill_dram_src, lr.prefill_dram_num)
+                fast_index_copy_jit(st_views[k], lr.prefill_dram_dst, dram_t, lr.prefill_dram_src, lr.prefill_dram_num)
 
     def _hit_d2d_usable(self) -> bool:
         """Whether the hit-D2D split can serve this prefill; logs the first fallback.
@@ -1635,16 +1689,18 @@ class OffloadMoeCache:
         if self._pending_whole_layer:
             self._copy_prefill_low_ram(layer_id, 0, overlap=False)
             return
-        if lr.evict_mode in ("concurrent", "sync"):
-            lr.launch_evict(self)
-        else:
-            lr._dtoh_deferred = True
+        ps = lr.pools[self.pool_of_layer[layer_id]]
+        if ps.ring_cap > 0:
+            if lr.evict_mode in ("concurrent", "sync"):
+                lr.launch_evict(self)
+            else:
+                lr._dtoh_deferred = True
         if self.source_runs is not None:
             from freetoken.kernel.triton.shard_copy import shard_copy
 
             shard_copy(
-                lr.vram_dev_ptrs,
-                lr.dram_dev_ptrs,
+                ps.vram_dev_ptrs,
+                ps.dram_dev_ptrs,
                 self._shard_runs,
                 self.evict_slots,
                 self.src_indices,
@@ -1652,13 +1708,13 @@ class OffloadMoeCache:
                 word=self._shard_word,
             )
             return
-        if lr._aligned_16:
+        if ps._aligned_16:
             from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
 
             fast_index_copy_multi_jit(
-                lr.vram_dev_ptrs,
-                lr.dram_dev_ptrs,
-                lr.feat_bytes,
+                ps.vram_dev_ptrs,
+                ps.dram_dev_ptrs,
+                ps.feat_bytes,
                 self.evict_slots,
                 self.src_indices,
                 self.num_indices,
@@ -1667,7 +1723,7 @@ class OffloadMoeCache:
             return
         from freetoken.kernel import fast_index_copy_jit
 
-        for dram_t, vram_t in zip(lr.dram_tensors, lr.vram_tensors):
+        for dram_t, vram_t in zip(ps.dram_tensors, ps.vram_tensors):
             if vram_t.numel() == 0:
                 continue
             fast_index_copy_jit(vram_t, self.evict_slots, dram_t, self.src_indices, self.num_indices)

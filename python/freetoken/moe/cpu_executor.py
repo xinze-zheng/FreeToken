@@ -316,9 +316,15 @@ class CpuMoeExecutor:
             "w": alloc_io(self.max_tokens, self.top_k, dtype=torch.float32),
             "y": alloc_io(self.max_tokens, self.H, dtype=torch.bfloat16),
         }
-        # Low-RAM mode addresses a unified [dram_total, ...] DRAM bank by dynamic slot id.
-        num_bank_rows = cache.low_ram.dram_total if getattr(cache, "low_ram", None) is not None else self.num_experts
-        self._num_bank_rows = num_bank_rows
+        # Low-RAM mode addresses per-pool unified [dram_total_p, ...] DRAM banks by pool-local slot id.
+        if getattr(cache, "low_ram", None) is not None:
+            self._layer_bank_rows = [
+                cache.low_ram.pools[cache.pool_of_layer[l]].dram_total for l in range(self.num_layers)
+            ]
+            num_bank_rows = max(self._layer_bank_rows)
+        else:
+            self._layer_bank_rows = [self.num_experts] * self.num_layers
+            num_bank_rows = self.num_experts
         self._ext = _cpu_moe.CpuMoeExecutor(
             num_threads=nthreads,
             num_layers=self.num_layers,
@@ -434,7 +440,10 @@ class CpuMoeExecutor:
 
             def inputs(step):
                 hidden.copy_(((base + step * 7) % 31 - 15) / 64)
-                cpu_ids = ((routes + step) % self._num_bank_rows).int()
+                cpu_ids = torch.empty_like(routes, dtype=torch.int32)
+                for i in range(3):
+                    rows_i = self._layer_bank_rows[i % self.num_layers]
+                    cpu_ids[i] = ((routes[i] + step) % rows_i).int()
                 cpu_ids[step % 3].fill_(-1)
                 cpu_ids[(step + 1) % 3, :, -1] = -1
                 ids.copy_(cpu_ids)

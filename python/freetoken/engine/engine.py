@@ -1086,34 +1086,76 @@ class Engine:
     def _init_low_ram_offload_moe_cache(
         self, config: EngineConfig, method, layer_methods, expert_parallel: bool | None
     ) -> OffloadMoeCache:
-        """Initialize --moe-low-ram: size VRAM from meta layout first, then stream directly into VRAM + reduced DRAM."""
-        from freetoken.engine.cache_budget import expert_bytes_per_slot, layer_slot_bytes
-        from freetoken.moe.low_ram import load_low_ram_expert_banks, plan_low_ram, spare_slots_override_from_env
+        """Initialize --moe-low-ram: size VRAM from meta layout first, then stream directly into VRAM + reduced DRAM.
 
-        if layer_methods is not None:
-            raise ValueError("--moe-low-ram does not support models with mixed expert quant formats")
-        if method is None or method.kind is QuantKind.GGUF:
-            raise ValueError("--moe-low-ram requires a single non-GGUF safetensors expert format")
+        Supports single-format safetensors (1-GPU and --tp N), GGUF checkpoints (single- or multi-pool),
+        and mixed-format safetensors checkpoints (1-GPU).
+        """
+        from freetoken.engine.cache_budget import expert_bytes_per_slot, layer_bank_bytes, layer_slot_bytes
+        from freetoken.moe.legacy_format import legacy_format_for
+        from freetoken.moe.low_ram import (
+            build_low_ram_mixed_expert_banks,
+            load_low_ram_expert_banks,
+            plan_low_ram,
+            plan_low_ram_pools,
+            spare_slots_override_from_env,
+        )
+
+        is_mixed_fmt = layer_methods is not None
+        is_gguf = (not is_mixed_fmt) and method is not None and method.kind is QuantKind.GGUF
+        if not is_mixed_fmt and method is None:
+            raise ValueError("--moe-low-ram requires a bound MoE quant method")
+        if self.split_experts is not None and (is_gguf or is_mixed_fmt):
+            raise ValueError("--moe-low-ram with --tp > 1 supports single-format non-GGUF checkpoints only")
 
         L, E = config.model_config.num_moe_layers, config.model_config.num_experts
         decode_target = config.model_config.decode_target
-        layout = method.layout()
-        meta_sources = {
-            role: [torch.empty((E, *spec.shape), dtype=spec.dtype, device="meta")] * L
-            for role, spec in layout.items()
-            if not spec.resident
-        }
+        layer_tags = None
+        row_tail_bytes = None
+        if is_gguf:
+            from freetoken.models.gguf.experts import inspect_gguf_expert_meta, load_low_ram_gguf_expert_banks
+
+            _, meta_sources, layer_tags, row_tail_bytes = inspect_gguf_expert_meta(
+                config.model_path, L, first_layer=config.model_config.first_k_dense_replace
+            )
+        elif is_mixed_fmt:
+            bank_roles = list(
+                dict.fromkeys(r for m in layer_methods for r, spec in m.layout().items() if not spec.resident)
+            )
+            meta_sources = {}
+            for r in bank_roles:
+                per_layer = []
+                for m in layer_methods:
+                    lay = m.layout()
+                    if r in lay and not lay[r].resident:
+                        per_layer.append(torch.empty((E, *lay[r].shape), dtype=lay[r].dtype, device="meta"))
+                    else:
+                        per_layer.append(torch.empty((E, 0), dtype=torch.uint8, device="meta"))
+                meta_sources[r] = per_layer
+            layer_tags = [legacy_format_for(m.kind, m.kernel.name) for m in layer_methods]
+        else:
+            layout = method.layout()
+            meta_sources = {
+                role: [torch.empty((E, *spec.shape), dtype=spec.dtype, device="meta")] * L
+                for role, spec in layout.items()
+                if not spec.resident
+            }
+
+        expert_counts = resolve_profile(config.moe_cache_split, config.model_path, L, E)
         self._moe_layer_slot_bytes = layer_slot_bytes(meta_sources)
-        self._moe_pool_groups = [list(range(L))]
-        self._moe_expert_counts = None
-        self._moe_slot_limit = method.slot_limit()
+        self._moe_pool_groups = group_layers(
+            config.moe_cache_scope, bank_layouts(meta_sources, layer_tags), self._moe_layer_slot_bytes
+        )
+        self._moe_expert_counts = expert_counts if len(self._moe_pool_groups) > 1 else None
+        self._moe_slot_limit = _slot_limit(layer_methods) if is_mixed_fmt else method.slot_limit()
         pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
         size_cap = sum(p.max_num_slots for p in pools)
         per_slot = expert_bytes_per_slot(meta_sources)
+        floor = stage_floor(layer_bank_bytes(meta_sources), pools, E, self._moe_expert_counts)
 
         if config.moe_cache_auto:
             size, pages, overlap = self._resolve_auto_moe_cache_size(
-                config, None, method, max_slots=size_cap, slot_sources=meta_sources
+                config, None, method, max_slots=size_cap, slot_sources=meta_sources, min_slots=floor
             )
             object.__setattr__(config, "moe_cache_size", size)
             object.__setattr__(config, "moe_prefill_overlap", overlap)
@@ -1125,6 +1167,11 @@ class Engine:
             )
         elif config.moe_cache_mem is not None:
             size = min(config.moe_cache_mem // per_slot, size_cap)
+            while (
+                size > floor
+                and self._moe_pool_bytes(split_slots(size, pools, self._moe_expert_counts)) > config.moe_cache_mem
+            ):
+                size -= 1
             overlap = config.moe_prefill_overlap and size >= 2 * E
             object.__setattr__(config, "moe_cache_size", size)
             object.__setattr__(config, "moe_prefill_overlap", overlap)
@@ -1140,27 +1187,66 @@ class Engine:
             object.__setattr__(config, "moe_cache_size", synced_size)
             object.__setattr__(config, "moe_prefill_overlap", config.moe_prefill_overlap and synced_size >= 2 * E)
         _require_offload_cache_size(config.moe_cache_size, E)
+        pool_sizes = split_slots(config.moe_cache_size, pools, self._moe_expert_counts)
+        if len(pools) > 1:
+            logger.info_rank0(
+                f"MoE low-ram slot pools: {len(pools)} pools of {min(pool_sizes)}-{max(pool_sizes)} slots "
+                f"({config.moe_cache_split})"
+            )
+            if decode_target == "gpu":
+                _clamp_decode_batch_to_pools(config, pool_sizes)
 
         max_decode_tokens = max(config.max_running_req, 1) * config.decode_rows_per_req
-        plan = plan_low_ram(
-            num_layers=L,
-            num_experts=E,
-            cache_size=config.moe_cache_size,
-            prefill_overlap=config.moe_prefill_overlap,
-            top_k=config.model_config.num_experts_per_tok,
-            max_decode_tokens=max_decode_tokens,
-            decode_target=decode_target,
-            spare_override=spare_slots_override_from_env(),
-        )
+        bank_roles = list(meta_sources.keys())
+        bank_row_bytes = [
+            [
+                meta_sources[r][grp[0]][0].numel() * meta_sources[r][grp[0]].element_size()
+                for r in bank_roles
+            ]
+            for grp in self._moe_pool_groups
+        ]
+        bank_pad_bytes = [
+            [
+                max((-(-row_tail_bytes[r][l] // 16) * 16) for l in grp) if row_tail_bytes is not None else 0
+                for r in bank_roles
+            ]
+            for grp in self._moe_pool_groups
+        ]
+
+        if len(pools) == 1 and not is_gguf and not is_mixed_fmt:
+            plan = plan_low_ram(
+                num_layers=L,
+                num_experts=E,
+                cache_size=config.moe_cache_size,
+                prefill_overlap=config.moe_prefill_overlap,
+                top_k=config.model_config.num_experts_per_tok,
+                max_decode_tokens=max_decode_tokens,
+                decode_target=decode_target,
+                spare_override=spare_slots_override_from_env(),
+            )
+        else:
+            plan = plan_low_ram_pools(
+                num_layers=L,
+                num_experts=E,
+                pool_groups=self._moe_pool_groups,
+                pool_sizes=pool_sizes,
+                bank_row_bytes=bank_row_bytes,
+                bank_pad_bytes=bank_pad_bytes,
+                prefill_overlap=config.moe_prefill_overlap,
+                top_k=config.model_config.num_experts_per_tok,
+                max_decode_tokens=max_decode_tokens,
+                decode_target=decode_target,
+                spare_override=spare_slots_override_from_env(),
+            )
         if plan.prefill_overlap != config.moe_prefill_overlap:
             logger.info_rank0(
-                f"--moe-low-ram: disabling MoE prefill overlap (cache_size={plan.cache_size} < 3*num_experts={3 * E}) "
+                f"--moe-low-ram: disabling MoE prefill overlap (cache_size={plan.cache_size}) "
                 f"to keep {plan.vram_resident} exclusive VRAM slots"
             )
             object.__setattr__(config, "moe_prefill_overlap", plan.prefill_overlap)
 
-        full_bytes = L * E * per_slot
-        dram_bytes = plan.dram_total * per_slot
+        full_bytes = sum(len(pp.layers) * E * sum(bank_row_bytes[p]) for p, pp in enumerate(plan.pools))
+        dram_bytes = sum(pp.dram_total * sum(bank_row_bytes[p]) for p, pp in enumerate(plan.pools))
         pin_bytes = (
             self.split_experts.low_ram_pinned_bank_bytes(method, plan)
             if self.split_experts is not None
@@ -1179,7 +1265,26 @@ class Engine:
 
         try:
             with _weight_load_context():
-                if self.split_experts is not None:
+                if is_gguf:
+                    banks, load_result = load_low_ram_gguf_expert_banks(
+                        config.model_path,
+                        L,
+                        first_layer=config.model_config.first_k_dense_replace,
+                        plan=plan,
+                        device=self.device,
+                        dummy=config.use_dummy_weight,
+                    )
+                elif is_mixed_fmt:
+                    banks, load_result = build_low_ram_mixed_expert_banks(
+                        config.model_path,
+                        config.model_config,
+                        layer_methods=layer_methods,
+                        plan=plan,
+                        device=self.device,
+                        dummy=config.use_dummy_weight,
+                        parallel=expert_parallel,
+                    )
+                elif self.split_experts is not None:
                     banks, load_result = self.split_experts.load_low_ram_banks(config, method, plan, self.device)
                 else:
                     banks, load_result = load_low_ram_expert_banks(
@@ -1195,6 +1300,8 @@ class Engine:
             raise RuntimeError(f"{exc}; {_pin_hint(self._host_tables_bytes)}") from exc
 
         source_runs = self.split_experts.low_ram_source_runs(method, banks) if self.split_experts is not None else None
+        cache_layout = None if (is_gguf or is_mixed_fmt) else method.layout()
+        cache_layer_layouts = [m.layout() for m in layer_methods] if is_mixed_fmt else None
         cache = OffloadMoeCache(
             num_layers=L,
             num_experts=E,
@@ -1206,10 +1313,11 @@ class Engine:
             quant_format=banks.quant_format,
             decode_target=decode_target,
             hybrid_max_fetch=config.moe_hybrid_max_fetch,
-            layout=layout,
-            max_slots=method.slot_limit(),
-            pool_of_layer=[0] * L,
-            pool_sizes=[plan.cache_size],
+            layout=cache_layout,
+            layer_layouts=cache_layer_layouts,
+            max_slots=self._moe_slot_limit,
+            pool_of_layer=pool_of_layer(pools, L),
+            pool_sizes=pool_sizes,
             layer_order=config.model_config.moe_layer_order or None,
         )
         cache.set_low_ram_sources(load_result, source_runs=source_runs)

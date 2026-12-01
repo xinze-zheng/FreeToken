@@ -100,7 +100,7 @@ def _ensure_experts_low_ram_kernel(
         if SMALL:
             u_reg = tl.load(usage_ptr + off_k, mask=off_k < cache_size, other=INF).to(tl.int64)
         for i in tl.range(num_missing):
-            can_ex = dtoh_count < ring_cap
+            can_ex = (ring_cap > 0) & (dtoh_count < ring_cap)
             if SMALL:
                 u_cand = tl.where(can_ex | (off_k < stage_slots), u_reg, INF)
                 victim = tl.argmin(u_cand, axis=0).to(tl.int32)
@@ -133,8 +133,9 @@ def _ensure_experts_low_ram_kernel(
                 tl.store(evict_slots_ptr + i, victim)
                 tl.store(src_indices_ptr + i, d_in)
             else:
-                vh = vram_head % ring_cap
-                dh = dram_head % ring_cap
+                safe_cap = tl.maximum(ring_cap, 1)
+                vh = vram_head % safe_cap
+                dh = dram_head % safe_cap
                 v_dst = tl.load(vram_free_ring_ptr + vh)
                 d_spare = tl.load(dram_free_ring_ptr + dh)
                 # All warps must read old ring entries before any warp overwrites them.
@@ -296,7 +297,7 @@ def _ensure_experts_hybrid_low_ram_kernel(
         if SMALL:
             u_reg = tl.load(usage_ptr + off_k, mask=off_k < cache_size, other=INF).to(tl.int64)
         for i in tl.range(num_fetch):
-            can_ex = dtoh_count < ring_cap
+            can_ex = (ring_cap > 0) & (dtoh_count < ring_cap)
             if SMALL:
                 u_cand = tl.where(can_ex | (off_k < stage_slots), u_reg, INF)
                 victim = tl.argmin(u_cand, axis=0).to(tl.int32)
@@ -334,8 +335,9 @@ def _ensure_experts_hybrid_low_ram_kernel(
                 tl.store(evict_slots_ptr + i, victim)
                 tl.store(src_indices_ptr + i, d_in)
             else:
-                vh = vram_head % ring_cap
-                dh = dram_head % ring_cap
+                safe_cap = tl.maximum(ring_cap, 1)
+                vh = vram_head % safe_cap
+                dh = dram_head % safe_cap
                 v_dst = tl.load(vram_free_ring_ptr + vh)
                 d_spare = tl.load(dram_free_ring_ptr + dh)
                 tl.debug_barrier()
@@ -465,7 +467,11 @@ def _reset_low_ram_cache_kernel(
 
 def ensure_experts_low_ram(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
     lr = cache.low_ram
-    num_slots = cache.cache_size
+    p = cache.pool_of_layer[layer_id]
+    ps = lr.pools[p]
+    lr._pending_pool_id = p
+    id_of_slot, usage = cache.pool_state(layer_id)
+    num_slots = ps.plan.cache_size
     block_e = triton.next_power_of_2(cache.num_experts)
     chunk = min(_HYBRID_EVICT_CHUNK, triton.next_power_of_2(num_slots))
     num_warps = 8 if chunk >= 4096 else 4
@@ -473,28 +479,28 @@ def ensure_experts_low_ram(cache, layer_id: int, expert_ids: torch.Tensor) -> No
         expert_ids,
         cache.slot_for_id.view(-1),
         lr.dram_slot_for_id.view(-1),
-        cache.id_of_slot,
-        cache.usage,
+        id_of_slot,
+        usage,
         cache.step,
         cache.active_mask,
         cache.evict_slots,
         cache.src_indices,
         cache.num_indices,
-        lr.vram_free_ring,
-        lr.vram_ring_head,
-        lr.dram_free_ring,
-        lr.dram_ring_head,
-        lr.dtoh_vram_slots,
-        lr.dtoh_dram_slots,
-        lr.num_dtoh,
+        ps.vram_free_ring,
+        ps.vram_ring_head,
+        ps.dram_free_ring,
+        ps.dram_ring_head,
+        ps.dtoh_vram_slots,
+        ps.dtoh_dram_slots,
+        ps.num_dtoh,
         cache.lru_stats[layer_id] if cache.collect_stats else expert_ids,
         lr.stat_evictions,
         layer_id,
         expert_ids.numel(),
         cache.num_experts,
         num_slots,
-        lr.stage_slots,
-        lr.ring_cap,
+        ps.stage_slots,
+        ps.ring_cap,
         BLOCK_E=block_e,
         CHUNK=chunk,
         SMALL=num_slots <= chunk,
@@ -518,11 +524,19 @@ def ensure_experts_hybrid_low_ram(
 ) -> HybridRoutes:
     lr = cache.low_ram
     assert expert_ids.is_cuda, "the hybrid ensure kernel runs on the GPU"
+    p = cache.pool_of_layer[layer_id]
+    ps = lr.pools[p]
+    lr._pending_pool_id = p
+    id_of_slot, usage = cache.pool_state(layer_id)
     frac_q16 = min(1 << 16, max(0, round(fetch_fraction * (1 << 16))))
     weights = weights.contiguous()
     routes = HybridRoutes(expert_ids, torch.empty_like(weights), torch.empty_like(expert_ids))
-    cap = lr.ring_cap if fetch_cap is None else min(fetch_cap, lr.ring_cap)
-    num_slots = cache.cache_size
+    if ps.ring_cap == 0:
+        # Inclusive fallback pool: all slots are volatile/clean, so fetches need no DtoH ring.
+        cap = cache.num_experts if fetch_cap is None else fetch_cap
+    else:
+        cap = ps.ring_cap if fetch_cap is None else min(fetch_cap, ps.ring_cap)
+    num_slots = ps.plan.cache_size
     block_e = triton.next_power_of_2(cache.num_experts)
     chunk = min(_HYBRID_EVICT_CHUNK, triton.next_power_of_2(num_slots))
     num_warps = 8 if chunk >= 4096 else 4
@@ -530,8 +544,8 @@ def ensure_experts_hybrid_low_ram(
         expert_ids,
         cache.slot_for_id.view(-1),
         lr.dram_slot_for_id.view(-1),
-        cache.id_of_slot,
-        cache.usage,
+        id_of_slot,
+        usage,
         cache.step,
         cache.active_mask,
         cache.evict_slots,
@@ -542,13 +556,13 @@ def ensure_experts_hybrid_low_ram(
         weights,
         routes.cpu_ids,
         routes.gpu_w,
-        lr.vram_free_ring,
-        lr.vram_ring_head,
-        lr.dram_free_ring,
-        lr.dram_ring_head,
-        lr.dtoh_vram_slots,
-        lr.dtoh_dram_slots,
-        lr.num_dtoh,
+        ps.vram_free_ring,
+        ps.vram_ring_head,
+        ps.dram_free_ring,
+        ps.dram_ring_head,
+        ps.dtoh_vram_slots,
+        ps.dtoh_dram_slots,
+        ps.num_dtoh,
         *(cache.hybrid_stats if cache.collect_stats else (expert_ids,) * 2),
         lr.stat_evictions,
         layer_id,
@@ -558,8 +572,8 @@ def ensure_experts_hybrid_low_ram(
         int(cap),
         cache.num_experts,
         num_slots,
-        lr.stage_slots,
-        lr.ring_cap,
+        ps.stage_slots,
+        ps.ring_cap,
         _HYBRID_FETCH_SEED,
         BLOCK_E=block_e,
         CHUNK=chunk,
@@ -575,6 +589,7 @@ def ensure_experts_hybrid_low_ram(
 
 def prefill_partition_low_ram(cache, layer_id: int) -> None:
     lr = cache.low_ram
+    ps = lr.pools[cache.pool_of_layer[layer_id]]
     num_experts = cache.num_experts
     _prefill_partition_low_ram_kernel[(1,)](
         cache.slot_for_id[layer_id],
@@ -585,7 +600,7 @@ def prefill_partition_low_ram(cache, layer_id: int) -> None:
         lr.prefill_dram_dst,
         lr.prefill_dram_src,
         lr.prefill_dram_num,
-        lr.stage_slots,
+        ps.stage_slots,
         num_experts,
         BLOCK=triton.next_power_of_2(num_experts),
     )
@@ -594,17 +609,19 @@ def prefill_partition_low_ram(cache, layer_id: int) -> None:
 def reset_low_ram_cache(cache) -> None:
     lr = cache.low_ram
     block = 256
-    grid = (triton.cdiv(max(cache.cache_size, cache.num_experts), block),)
-    _reset_low_ram_cache_kernel[grid](
-        cache.slot_for_id.view(-1),
-        cache.id_of_slot,
-        cache.usage,
-        cache.step,
-        cache.active_mask,
-        cache.num_indices,
-        lr.num_dtoh,
-        lr.stage_slots,
-        cache.cache_size,
-        cache.num_experts,
-        BLOCK=block,
-    )
+    for p, ps in enumerate(lr.pools):
+        pool_sz = ps.plan.cache_size
+        grid = (triton.cdiv(max(pool_sz, cache.num_experts), block),)
+        _reset_low_ram_cache_kernel[grid](
+            cache.slot_for_id.view(-1),
+            cache._pool_id_of_slot[p],
+            cache._pool_usage[p],
+            cache.step,
+            cache.active_mask,
+            cache.num_indices,
+            ps.num_dtoh,
+            ps.stage_slots,
+            pool_sz,
+            cache.num_experts,
+            BLOCK=block,
+        )

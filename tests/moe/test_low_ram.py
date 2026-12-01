@@ -279,3 +279,259 @@ def test_low_ram_hybrid_parity_and_cuda_graph(d2h_engine, evict_mode):
         torch.testing.assert_close(out_buf, y_ref, atol=2e-2, rtol=2e-2)
 
     lr_cache.low_ram.verify_invariants(lr_cache)
+
+
+def test_plan_low_ram_pools_geometry_and_safety():
+    from freetoken.moe.low_ram import plan_low_ram_pools
+
+    # 3 heterogeneous pools simulating Q6_K (2L, widest) + Q4_K (4L, mid) + Q3_K (6L, narrow) with MMQ tail pads.
+    E = 16
+    groups = [[0, 1], [2, 3, 4, 5], [6, 7, 8, 9, 10, 11]]
+    sizes = [12, 36, 60]
+    rows = [[4096, 2048], [3072, 1536], [2048, 1024]]
+    pads = [[256, 128], [128, 64], [64, 32]]
+    plan = plan_low_ram_pools(
+        num_layers=12,
+        num_experts=E,
+        pool_groups=groups,
+        pool_sizes=sizes,
+        bank_row_bytes=rows,
+        bank_pad_bytes=pads,
+        prefill_overlap=False,
+        top_k=4,
+        max_decode_tokens=3,  # M = 12
+        decode_target="gpu",
+    )
+    p0, p1, p2 = plan.pools
+    assert p0.is_inclusive and p0.ring_cap == 0 and p0.vram_resident == 0 and p0.dram_total == 2 * E
+    assert 0 < p1.stage_slots < 12
+    assert p1.stage_slots + p1.ring_cap >= 12
+    assert p1.vram_resident > 0 and p1.dram_total < 4 * E
+    assert p2.stage_slots == 0 and p2.ring_cap >= 12
+    assert p2.vram_resident > 0 and p2.dram_total < 6 * E
+
+    plan_hyb = plan_low_ram_pools(
+        num_layers=12,
+        num_experts=E,
+        pool_groups=groups,
+        pool_sizes=sizes,
+        bank_row_bytes=rows,
+        bank_pad_bytes=pads,
+        prefill_overlap=False,
+        top_k=4,
+        max_decode_tokens=4,
+        decode_target="hybrid",
+    )
+    assert plan_hyb.pools[2].stage_slots == 0
+    assert plan_hyb.pools[2].ring_cap == 4
+
+    plan_tight = plan_low_ram_pools(
+        num_layers=12,
+        num_experts=E,
+        pool_groups=groups,
+        pool_sizes=[12, 20, 20],
+        bank_row_bytes=rows,
+        bank_pad_bytes=pads,
+        prefill_overlap=True,
+        top_k=4,
+        max_decode_tokens=1,
+        decode_target="hybrid",
+    )
+    assert not plan_tight.prefill_overlap
+    assert plan_tight.vram_resident > 0
+
+
+@cuda
+@pytest.mark.parametrize("prefill_overlap", [False, True])
+@pytest.mark.parametrize("decode_target", ["gpu", "hybrid"])
+def test_low_ram_multi_pool_raw_banks_byte_integrity(prefill_overlap, decode_target):
+    """3-pool heterogeneous uint8 raw-bank cache (swallowed + partial + trailing pools + MMQ tail pads)."""
+    from freetoken.moe.host_banks import HostBank, pin_banks
+    from freetoken.moe.low_ram import LowRamLoadResult, alloc_low_ram_vram_slabs, plan_low_ram_pools
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    device = torch.device("cuda:0")
+    L, E, TOPK = 6, 8, 3
+    groups = [[0], [1, 2], [3, 4, 5]]
+    pool_sizes = [6, 16, 20] if not prefill_overlap else [6, 22, 24]
+    pool_shapes = [
+        [(16, 32), (8, 32)],
+        [(16, 24), (8, 24)],
+        [(16, 16), (8, 16)],
+    ]
+    pool_pads = [[64, 32], [48, 32], [32, 16]]
+    bank_roles = ["gate_up", "down"]
+    pool_layouts = [[(torch.uint8, s0), (torch.uint8, s1)] for s0, s1 in pool_shapes]
+    bank_row_bytes = [[s0[0] * s0[1], s1[0] * s1[1]] for s0, s1 in pool_shapes]
+
+    plan = plan_low_ram_pools(
+        num_layers=L,
+        num_experts=E,
+        pool_groups=groups,
+        pool_sizes=pool_sizes,
+        bank_row_bytes=bank_row_bytes,
+        bank_pad_bytes=pool_pads,
+        prefill_overlap=prefill_overlap,
+        top_k=TOPK,
+        max_decode_tokens=2,
+        decode_target=decode_target,
+    )
+    assert plan.prefill_overlap == prefill_overlap
+    assert plan.pools[0].is_inclusive
+    assert plan.pools[2].stage_slots == 0 and plan.pools[2].vram_resident > 0
+
+    gen = torch.Generator().manual_seed(1234)
+    gt = {r: [] for r in bank_roles}
+    layer_tags = []
+    row_tail_bytes = {r: [] for r in bank_roles}
+    for l in range(L):
+        p = plan.pool_of_layer[l]
+        s0, s1 = pool_shapes[p]
+        gt["gate_up"].append(torch.randint(1, 255, (E, *s0), dtype=torch.uint8, generator=gen))
+        gt["down"].append(torch.randint(1, 255, (E, *s1), dtype=torch.uint8, generator=gen))
+        layer_tags.append(("ggml", f"T{p}", f"T{p}"))
+        row_tail_bytes["gate_up"].append(pool_pads[p][0])
+        row_tail_bytes["down"].append(pool_pads[p][1])
+
+    vram_caches, vram_pool_views, raw_banks = alloc_low_ram_vram_slabs(
+        bank_roles=bank_roles,
+        pool_layouts=pool_layouts,
+        pool_sizes=pool_sizes,
+        pool_pad_bytes=pool_pads,
+        device=device,
+    )
+    assert raw_banks
+
+    pool_dram_banks = [{} for _ in range(len(groups))]
+    all_hb = {}
+    for p, pp in enumerate(plan.pools):
+        for k, r in enumerate(bank_roles):
+            hb = HostBank((pp.dram_total, *pool_shapes[p][k]), torch.uint8)
+            all_hb[(p, r)] = hb
+            pool_dram_banks[p][r] = hb.tensor
+    for l in range(L):
+        p = plan.pool_of_layer[l]
+        vc = plan.vram_per_layer[l]
+        vb = plan.vram_layer_base[l]
+        db = plan.dram_layer_base[l]
+        for r in bank_roles:
+            if vc > 0:
+                vram_pool_views[p][r][vb : vb + vc].copy_(gt[r][l][:vc])
+            if E - vc > 0:
+                pool_dram_banks[p][r][db : db + (E - vc)].copy_(gt[r][l][vc:])
+    pin_banks(all_hb)
+
+    load_res = LowRamLoadResult(
+        plan=plan,
+        vram_caches=vram_caches,
+        dram_banks=pool_dram_banks[0],
+        dram_host_banks=all_hb,
+        pool_dram_banks=pool_dram_banks,
+        layer_tags=layer_tags,
+        row_tail_bytes=row_tail_bytes,
+    )
+    cache = OffloadMoeCache(
+        num_layers=L,
+        num_experts=E,
+        cache_size=plan.cache_size,
+        device=device,
+        prefill_overlap=prefill_overlap,
+        quant_format="gguf",
+        decode_target=decode_target,
+        hybrid_max_fetch=2,
+        pool_of_layer=list(plan.pool_of_layer),
+        pool_sizes=pool_sizes,
+    )
+    cache.set_low_ram_sources(load_res, evict_mode="concurrent", d2h_engine="sm")
+    cache.low_ram.verify_invariants(cache)
+
+    for step in range(20):
+        for l in range(L):
+            p = plan.pool_of_layer[l]
+            bs = 2 if (step % 2 == 0) else 1
+            ids = torch.stack([torch.randperm(E, generator=gen)[:TOPK] for _ in range(bs)]).to(torch.int32).to(device)
+            orig_ids = ids.clone()
+            if decode_target == "hybrid":
+                w = torch.softmax(torch.randn(bs, TOPK, generator=gen), dim=-1).to(device)
+                gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(l, ids, w, clamp=False)
+                cache.copy_missing()
+                cache.after_hybrid_sync()
+                cache.flush_evict()
+                torch.cuda.synchronize(device)
+                views = cache.pool_bank_views(l)
+                for bi in range(bs):
+                    for ki in range(TOPK):
+                        e = int(orig_ids[bi, ki])
+                        gs = int(gpu_slots[bi, ki])
+                        cs = int(cpu_ids[bi, ki])
+                        if gs >= 0:
+                            assert cs == -1
+                            assert torch.equal(views[0][gs].cpu(), gt["gate_up"][l][e])
+                            assert torch.equal(views[1][gs].cpu(), gt["down"][l][e])
+                        else:
+                            assert cs >= 0 and float(gpu_w[bi, ki]) == 0.0
+                            assert torch.equal(pool_dram_banks[p]["gate_up"][cs], gt["gate_up"][l][e])
+                            assert torch.equal(pool_dram_banks[p]["down"][cs], gt["down"][l][e])
+            else:
+                cache.ensure_experts(l, ids)
+                cache.copy_missing()
+                cache.flush_evict()
+                torch.cuda.synchronize(device)
+                views = cache.pool_bank_views(l)
+                for bi in range(bs):
+                    for ki in range(TOPK):
+                        e = int(orig_ids[bi, ki])
+                        gs = int(ids[bi, ki])
+                        assert torch.equal(views[0][gs].cpu(), gt["gate_up"][l][e])
+                        assert torch.equal(views[1][gs].cpu(), gt["down"][l][e])
+    cache.low_ram.verify_invariants(cache)
+
+    for l in range(L):
+        step = cache.prefill_step(l)
+        if prefill_overlap:
+            cache.prefetch_prefill_layer(l, step)
+            if l + 1 < L:
+                cache.prefetch_prefill_layer(l + 1, step + 1)
+            views = cache.wait_prefill_layer(l, step)
+            buf_id = step % 2
+        else:
+            cache.materialize_layer(l)
+            cache.copy_missing()
+            views = cache.stage_views(l, 0)
+            buf_id = 0
+        torch.cuda.synchronize(device)
+        assert torch.equal(views[0].cpu(), gt["gate_up"][l]), f"prefill gate_up mismatch at layer {l}"
+        assert torch.equal(views[1].cpu(), gt["down"][l]), f"prefill down mismatch at layer {l}"
+        for tail in cache._stage_tails[cache.layer_layout[l]][buf_id]:
+            assert int(tail.sum().item()) == 0, f"non-zero MMQ stage tail at layer {l}"
+        cache.release_prefill_layer(l, step)
+    cache.low_ram.verify_invariants(cache)
+
+    cache.reset()
+    cache.low_ram.verify_invariants(cache)
+    for l in range(L):
+        ids = torch.arange(TOPK, dtype=torch.int32, device=device).unsqueeze(0)
+        if decode_target == "hybrid":
+            w = torch.full((1, TOPK), 1.0 / TOPK, device=device)
+            gpu_slots, _, cpu_ids = cache.ensure_experts_hybrid(l, ids, w, clamp=False)
+            cache.copy_missing()
+            cache.after_hybrid_sync()
+            cache.flush_evict()
+            torch.cuda.synchronize(device)
+            views = cache.pool_bank_views(l)
+            p = plan.pool_of_layer[l]
+            for ki in range(TOPK):
+                gs, cs = int(gpu_slots[0, ki]), int(cpu_ids[0, ki])
+                if gs >= 0:
+                    assert torch.equal(views[0][gs].cpu(), gt["gate_up"][l][ki])
+                else:
+                    assert torch.equal(pool_dram_banks[p]["gate_up"][cs], gt["gate_up"][l][ki])
+        else:
+            cache.ensure_experts(l, ids)
+            cache.copy_missing()
+            cache.flush_evict()
+            torch.cuda.synchronize(device)
+            views = cache.pool_bank_views(l)
+            for ki in range(TOPK):
+                assert torch.equal(views[0][int(ids[0, ki])].cpu(), gt["gate_up"][l][ki])
+    cache.low_ram.verify_invariants(cache)

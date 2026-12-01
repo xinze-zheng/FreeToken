@@ -8,6 +8,7 @@ gpt-oss files carry per-expert gate / up / down biases; every layer then also ge
 from __future__ import annotations
 
 import contextlib
+import gc
 import os
 
 import torch
@@ -169,4 +170,221 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
     return ExpertBanks(("gguf_scaled" if scaled else "gguf") + ("_bias" if biased else ""), sources, kind=QuantKind.GGUF, kernel="ggml", layout=None, layer_tags=tags, row_tail_bytes=tails)
 
 
-__all__ = ["load_gguf_expert_banks", "resident_expert_bank"]
+def inspect_gguf_expert_meta(
+    model_path: str,
+    num_layers: int,
+    *,
+    first_layer: int = 0,
+) -> tuple[str, dict[str, list[torch.Tensor]], list[tuple[str, str, str]], dict[str, list[int]]]:
+    """Inspect GGUF expert bank shapes, dtypes, quant tags, and MMQ tails from header metadata only (0 weight bytes read)."""
+    index = gguf_tensor_index(model_path)
+    scaled = has_expert_scales({name: info.ggml_type for name, info in index.items()})
+    biased = f"blk.{first_layer}.ffn_gate_exps.bias" in index
+    roles = ("gate_up", "down", "global") if scaled else ("gate_up", "down")
+    roles += ("gate_up_bias", "down_bias") if biased else ()
+    meta_sources: dict[str, list[torch.Tensor]] = {role: [] for role in roles}
+    tails: dict[str, list[int]] = {role: [] for role in roles}
+    tags: list[tuple[str, str, str]] = []
+
+    def _shape_and_dtype(info: GgufTensorInfo) -> tuple[tuple[int, int, int], torch.dtype]:
+        k, rows, experts = info.ne
+        fd = float_dtype(info.ggml_type)
+        if fd is None:
+            return (experts, rows, info.nbytes // (experts * rows)), torch.uint8
+        return (experts, rows, k), fd
+
+    for layer in range(num_layers):
+        blk = f"blk.{first_layer + layer}"
+        down = index[f"{blk}.ffn_down_exps.weight"]
+        if f"{blk}.ffn_gate_up_exps.weight" in index:
+            gate = index[f"{blk}.ffn_gate_up_exps.weight"]
+            parts = [gate]
+        else:
+            gate, up = index[f"{blk}.ffn_gate_exps.weight"], index[f"{blk}.ffn_up_exps.weight"]
+            if gate.ggml_type != up.ggml_type:
+                raise NotImplementedError(f"{blk}: gate and up experts have different ggml types")
+            parts = [gate, up]
+        tags.append(("ggml", type_name(gate.ggml_type), type_name(down.ggml_type)))
+        tails["gate_up"].append(mmq_tail_bytes(gate.ggml_type, gate.ne[0]))
+        tails["down"].append(mmq_tail_bytes(down.ggml_type, down.ne[0]))
+        if scaled:
+            tails["global"].append(0)
+        if biased:
+            tails["gate_up_bias"].append(0)
+            tails["down_bias"].append(0)
+
+        pure_float = float_dtype(gate.ggml_type) is not None and float_dtype(down.ggml_type) is not None
+        part_meta = [_shape_and_dtype(info) for info in parts]
+        down_shape, down_dt = _shape_and_dtype(down)
+        experts = part_meta[0][0][0]
+        gate_up_shape = (experts, sum(s[1] for s, _ in part_meta), part_meta[0][0][2])
+        gu_dtype, down_dtype = (torch.bfloat16, torch.bfloat16) if pure_float else (part_meta[0][1], down_dt)
+
+        meta_sources["gate_up"].append(torch.empty(gate_up_shape, dtype=gu_dtype, device="meta"))
+        meta_sources["down"].append(torch.empty(down_shape, dtype=down_dtype, device="meta"))
+        if scaled:
+            meta_sources["global"].append(torch.empty((experts, 4), dtype=torch.float32, device="meta"))
+        if biased:
+            meta_sources["gate_up_bias"].append(torch.empty((experts, gate_up_shape[1]), dtype=torch.bfloat16, device="meta"))
+            meta_sources["down_bias"].append(torch.empty((experts, down_shape[1]), dtype=torch.bfloat16, device="meta"))
+
+    quant_format = ("gguf_scaled" if scaled else "gguf") + ("_bias" if biased else "")
+    return quant_format, meta_sources, tags, tails
+
+
+def load_low_ram_gguf_expert_banks(
+    model_path: str,
+    num_layers: int,
+    *,
+    first_layer: int = 0,
+    plan,
+    device: torch.device,
+    dummy: bool = False,
+):
+    """Stream GGUF routed experts directly into per-pool GPU VRAM slabs and reduced unified DRAM banks (--moe-low-ram)."""
+    from freetoken.moe.expert_banks import ExpertBanks
+    from freetoken.moe.host_banks import HostBank, pin_banks
+    from freetoken.moe.low_ram import LowRamLoadResult, alloc_low_ram_vram_slabs
+    from .reader import _reader
+
+    quant_format, meta_sources, tags, tails = inspect_gguf_expert_meta(
+        model_path, num_layers, first_layer=first_layer
+    )
+    bank_roles = list(meta_sources.keys())
+    P = len(plan.pools)
+    E = plan.num_experts
+
+    pool_layouts: list[list[tuple[torch.dtype, tuple[int, ...]]]] = []
+    pool_pad_bytes: list[list[int]] = []
+    for pp in plan.pools:
+        rep = pp.layers[0]
+        pool_layouts.append([(meta_sources[r][rep].dtype, tuple(meta_sources[r][rep].shape[1:])) for r in bank_roles])
+        pool_pad_bytes.append([
+            max((-(-tails[r][l] // 16) * 16) for l in pp.layers) for r in bank_roles
+        ])
+
+    vram_caches, vram_pool_views, _ = alloc_low_ram_vram_slabs(
+        bank_roles=bank_roles,
+        pool_layouts=pool_layouts,
+        pool_sizes=[pp.cache_size for pp in plan.pools],
+        pool_pad_bytes=pool_pad_bytes,
+        device=device,
+    )
+
+    # Unpadded per-pool unified DRAM banks (matching load_gguf_expert_banks and CpuMoeExecutor expectations).
+    pool_dram_banks: list[dict[str, torch.Tensor]] = [{} for _ in range(P)]
+    all_hb: dict[tuple[int, str], HostBank] = {}
+    for p, pp in enumerate(plan.pools):
+        for k, role in enumerate(bank_roles):
+            dtype, shape = pool_layouts[p][k]
+            hb = HostBank((pp.dram_total, *shape), dtype)
+            all_hb[(p, role)] = hb
+            pool_dram_banks[p][role] = hb.tensor
+
+    index = gguf_tensor_index(model_path)
+    scaled = "global" in bank_roles
+    biased = "gate_up_bias" in bank_roles
+
+    for layer in range(num_layers):
+        p = plan.pool_of_layer[layer]
+        v_cnt = plan.vram_per_layer[layer]
+        v_base = plan.vram_layer_base[layer]
+        d_base = plan.dram_layer_base[layer]
+        d_cnt = E - v_cnt
+
+        if dummy:
+            for role in bank_roles:
+                if role == "global":
+                    if v_cnt > 0:
+                        vram_pool_views[p][role][v_base : v_base + v_cnt].fill_(1.0)
+                    if d_cnt > 0:
+                        pool_dram_banks[p][role][d_base : d_base + d_cnt].fill_(1.0)
+                else:
+                    if v_cnt > 0:
+                        vram_pool_views[p][role][v_base : v_base + v_cnt].zero_()
+                    if d_cnt > 0:
+                        pool_dram_banks[p][role][d_base : d_base + d_cnt].zero_()
+            continue
+
+        blk = f"blk.{first_layer + layer}"
+        down = index[f"{blk}.ffn_down_exps.weight"]
+        if f"{blk}.ffn_gate_up_exps.weight" in index:
+            parts = [index[f"{blk}.ffn_gate_up_exps.weight"]]
+        else:
+            parts = [index[f"{blk}.ffn_gate_exps.weight"], index[f"{blk}.ffn_up_exps.weight"]]
+
+        rows = [_expert_rows(info) for info in parts]
+        d = _expert_rows(down)
+        start = 0
+        for r in rows:
+            span = r.shape[1]
+            if v_cnt > 0:
+                vram_pool_views[p]["gate_up"][v_base : v_base + v_cnt, start : start + span].copy_(r[:v_cnt])
+            if d_cnt > 0:
+                pool_dram_banks[p]["gate_up"][d_base : d_base + d_cnt, start : start + span].copy_(r[v_cnt:])
+            start += span
+        if v_cnt > 0:
+            vram_pool_views[p]["down"][v_base : v_base + v_cnt].copy_(d[:v_cnt])
+        if d_cnt > 0:
+            pool_dram_banks[p]["down"][d_base : d_base + d_cnt].copy_(d[v_cnt:])
+
+        if scaled:
+            sc = _expert_scales(parts, down, E)
+            if v_cnt > 0:
+                vram_pool_views[p]["global"][v_base : v_base + v_cnt].copy_(sc[:v_cnt])
+            if d_cnt > 0:
+                pool_dram_banks[p]["global"][d_base : d_base + d_cnt].copy_(sc[v_cnt:])
+
+        if biased:
+            gate_b, up_b, down_b = (
+                float_tensor(index[f"{blk}.ffn_{q}_exps.bias"]).to(torch.bfloat16) for q in ("gate", "up", "down")
+            )
+            gate_up_bias = torch.cat([gate_b, up_b], dim=1)
+            for role, rows_bias in (("gate_up_bias", gate_up_bias), ("down_bias", down_b)):
+                if v_cnt > 0:
+                    vram_pool_views[p][role][v_base : v_base + v_cnt].copy_(rows_bias[:v_cnt])
+                if d_cnt > 0:
+                    pool_dram_banks[p][role][d_base : d_base + d_cnt].copy_(rows_bias[v_cnt:])
+
+        for info in (*parts, down):
+            _drop_page_cache(info)
+
+    if torch.cuda.is_available() and all_hb:
+        pin_banks(all_hb)
+    if hasattr(_reader, "cache_clear"):
+        _reader.cache_clear()
+    gc.collect()
+
+    dram_total_bytes = sum(t.numel() * t.element_size() for db in pool_dram_banks for t in db.values())
+    logger.info_rank0(
+        f"low-ram GGUF expert banks: {num_layers} layers across {P} pool(s), "
+        f"{dram_total_bytes / 2**30:.2f} GiB in host RAM + {plan.vram_resident} exclusive VRAM slots"
+    )
+    sources = {role: [pool_dram_banks[plan.pool_of_layer[l]][role] for l in range(num_layers)] for role in bank_roles}
+    banks = ExpertBanks(
+        quant_format,
+        sources,
+        kind=QuantKind.GGUF,
+        kernel="ggml",
+        layout=None,
+        layer_tags=tags,
+        row_tail_bytes=tails,
+    )
+    result = LowRamLoadResult(
+        plan=plan,
+        vram_caches=vram_caches,
+        dram_banks=pool_dram_banks[0],
+        dram_host_banks=all_hb,
+        pool_dram_banks=pool_dram_banks,
+        layer_tags=tags,
+        row_tail_bytes=tails,
+    )
+    return banks, result
+
+
+__all__ = [
+    "inspect_gguf_expert_meta",
+    "load_gguf_expert_banks",
+    "load_low_ram_gguf_expert_banks",
+    "resident_expert_bank",
+]
