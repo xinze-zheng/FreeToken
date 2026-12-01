@@ -170,6 +170,12 @@ class GraphRunner:
         if self.moe_offload_cache is not None:
             self.moe_offload_cache.reset()
 
+    def _run_forward(self) -> Any:
+        out = self.forward()
+        if self.moe_offload_cache is not None and hasattr(self.moe_offload_cache, "flush_evict"):
+            self.moe_offload_cache.flush_evict()
+        return out
+
     def _store_output(self, bs: int, out: Any) -> None:
         self._out_is_tuple = isinstance(out, tuple)
         outs = out if self._out_is_tuple else (out,)
@@ -230,11 +236,11 @@ class GraphRunner:
             if self.linear_backend is not None:
                 self.linear_backend.prepare_for_capture(batch)
             with get_global_ctx().forward_batch(batch, **self.ctx_override):
-                self._store_output(bs, self.forward())
+                self._store_output(bs, self._run_forward())
                 # Keep the offload cache warmed for capture. Resetting here forces
                 # CUDA graph capture to replay cold-cache expert copies.
                 with torch.cuda.graph(graph, pool=pool, stream=self.stream):
-                    self._store_output(bs, self.forward())
+                    self._store_output(bs, self._run_forward())
                 _upload_graph(graph, self.stream)
                 self._reset_moe_offload_cache()
             if pool is None:

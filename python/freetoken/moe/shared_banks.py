@@ -11,6 +11,7 @@ under ``rank`` placement each rank has its own.
 from __future__ import annotations
 
 import ctypes
+import gc
 import math
 import mmap
 import os
@@ -133,6 +134,55 @@ def arena_bytes(layout: dict, num_experts: int, num_layers: int) -> int:
     return num_layers * sum(
         _round_page(num_experts * math.prod(spec.shape) * spec.dtype.itemsize) for spec in layout.values() if not spec.resident
     )
+
+
+def low_ram_arena_bytes(layout: dict, dram_total: int) -> int:
+    """Bytes a unified low-ram DRAM arena needs for dram_total rows in layout (page-aligned per bank)."""
+    return sum(
+        _round_page(dram_total * math.prod(spec.shape) * spec.dtype.itemsize)
+        for spec in layout.values()
+        if not spec.resident
+    )
+
+
+class _TempSharedArena:
+    """Temporary memfd staging arena for wave-loading multi-GPU VRAM experts; closed immediately after load."""
+
+    def __init__(self, nbytes: int, node: int | None):
+        self.size = _round_page(max(nbytes, 1))
+        self.node = node
+        self.fd = os.memfd_create("freetoken-lowram-stage", 0)
+        os.ftruncate(self.fd, self.size)
+        self.buffer = mmap.mmap(self.fd, self.size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        self.addr = ctypes.addressof(ctypes.c_char.from_buffer(self.buffer))
+        bind_to_node(self.addr, self.size, node)
+        self._next = 0
+
+    def allocate_offset(self, shape: tuple[int, ...], dtype: torch.dtype) -> int:
+        nbytes = math.prod(shape) * dtype.itemsize
+        span = _round_page(nbytes)
+        off = self._next
+        if off + span > self.size:
+            raise ValueError(f"temp staging arena overflow ({off + span} > {self.size})")
+        self._next += span
+        return off
+
+    def handle(self) -> dict:
+        return {"path": f"/proc/{os.getpid()}/fd/{self.fd}", "size": self.size, "node": self.node}
+
+    def close(self) -> None:
+        try:
+            self.buffer.close()
+        finally:
+            os.close(self.fd)
+
+
+def _attach_temp_arena(handle: dict) -> mmap.mmap:
+    fd = os.open(handle["path"], os.O_RDWR)
+    try:
+        return mmap.mmap(fd, handle["size"], flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    finally:
+        os.close(fd)
 
 
 def _gather(group, value) -> list:
@@ -296,6 +346,254 @@ def load_placed_expert_banks(placement, rank: int, method, read_pieces: Callable
     )
 
 
+def load_placed_low_ram_expert_banks(
+    placement,
+    rank: int,
+    method,
+    read_pieces: Callable | None,
+    *,
+    plan,
+    device: torch.device,
+    timeout: float = 3 * 3600,
+):
+    """Wave-load routed experts once across all TP ranks directly into GPU VRAM + reduced NUMA DRAM banks.
+
+    Supports both --moe-host-pool rank (one reduced bank per rank) and --moe-host-pool numa (one reduced
+    wide bank per NUMA node shared by its GPUs). Temporary per-wave staging memfds are unmapped and closed
+    before returning so peak host RAM stays tightly bounded by plan.dram_total.
+    """
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from freetoken.kernel.pinned import host_register
+    from freetoken.moe.expert_banks import ExpertBanks, _dummy_fill
+    from freetoken.moe.legacy_format import legacy_format_for
+    from freetoken.moe.low_ram import LowRamLoadResult
+
+    group = dist.new_group(backend="gloo", timeout=timedelta(seconds=timeout))
+    slicing, kernel = method.expert_slicing(), method.kernel
+    kernels = _gather(group, kernel.name)
+    if len(set(kernels)) != 1:
+        raise ValueError(f"the ranks would pack the shared expert banks for different kernels: {kernels} (by rank)")
+    plans = _gather(group, (plan.cache_size, plan.stage_slots, plan.ring_cap, plan.vram_resident, plan.dram_total))
+    if len(set(plans)) != 1:
+        raise ValueError(f"--moe-low-ram plans differ across TP ranks: {plans}")
+
+    E, L, world = plan.num_experts, plan.num_layers, placement.world_size
+    bank_configs = [slicing.config_at(bank.interval.width) for bank in placement.banks]
+    bank_layouts = [{role: spec for role, spec in kernel.layout(cfg).items() if not spec.resident} for cfg in bank_configs]
+    dram_arena_sizes = [low_ram_arena_bytes(lay, plan.dram_total) for lay in bank_layouts]
+    check_node_memory(placement, dram_arena_sizes)
+
+    gpu_configs = [slicing.config_at(iv.width) for iv in placement.gpu]
+    gpu_layouts = [{role: spec for role, spec in kernel.layout(cfg).items() if not spec.resident} for cfg in gpu_configs]
+
+    # 1. Allocate reduced permanent DRAM arenas (one per placement bank).
+    created_dram, failure = {}, None
+    try:
+        for i, bank in enumerate(placement.banks):
+            if bank.owner == rank:
+                arena = SharedBankArena(dram_arena_sizes[i], bank.node)
+                offsets = {
+                    role: arena.allocate((plan.dram_total, *spec.shape), spec.dtype).offset
+                    for role, spec in bank_layouts[i].items()
+                }
+                created_dram[i] = (arena, offsets)
+    except BaseException as exc:
+        failure = exc
+    dram_handles = {i: (arena.handle(), offsets) for i, (arena, offsets) in created_dram.items()}
+    pub_dram = {i: h for part in _gather(group, dram_handles) for i, h in part.items()}
+    _raise_any(group, failure)
+
+    dram_mappings, dram_targets = [], []
+    for i in range(len(placement.banks)):
+        if i in created_dram:
+            buf, addr = created_dram[i][0].buffer, created_dram[i][0].addr
+        else:
+            buf, addr = attach_arena(pub_dram[i][0])
+        dram_mappings.append((buf, addr, pub_dram[i][0]["size"]))
+        offsets = pub_dram[i][1]
+        dram_targets.append({
+            role: torch.frombuffer(buf, dtype=spec.dtype, count=plan.dram_total * math.prod(spec.shape), offset=offsets[role]).view(
+                plan.dram_total, *spec.shape
+            )
+            for role, spec in bank_layouts[i].items()
+        })
+
+    # 2. Allocate this rank's GPU VRAM caches at its exact GPU slice width.
+    vram_caches = {
+        role: torch.zeros((plan.cache_size, *spec.shape), dtype=spec.dtype, device=device)
+        for role, spec in gpu_layouts[rank].items()
+    }
+
+    # 3. Allocate tiny temporary wave-staging memfds (one per GPU rank, world * v_max rows) and map across ranks.
+    v_max = max(plan.vram_per_layer) if plan.vram_per_layer else 0
+    my_temp_arena: _TempSharedArena | None = None
+    attached_temp_bufs: list[mmap.mmap] = []
+    stage_targets: list[dict[str, torch.Tensor]] = []
+    if v_max > 0:
+        failure = None
+        try:
+            stage_bytes = low_ram_arena_bytes(gpu_layouts[rank], world * v_max)
+            my_temp_arena = _TempSharedArena(stage_bytes, placement.bank_of(rank).node)
+            my_stage_offsets = {
+                role: my_temp_arena.allocate_offset((world, v_max, *spec.shape), spec.dtype)
+                for role, spec in gpu_layouts[rank].items()
+            }
+        except BaseException as exc:
+            failure = exc
+        pub_stage = _gather(group, None if my_temp_arena is None else (my_temp_arena.handle(), my_stage_offsets))
+        _raise_any(group, failure)
+        for r in range(world):
+            h, offs = pub_stage[r]
+            if r == rank:
+                sbuf = my_temp_arena.buffer
+            else:
+                sbuf = _attach_temp_arena(h)
+                attached_temp_bufs.append(sbuf)
+            stage_targets.append({
+                role: torch.frombuffer(
+                    sbuf, dtype=spec.dtype, count=world * v_max * math.prod(spec.shape), offset=offs[role]
+                ).view(world, v_max, *spec.shape)
+                for role, spec in gpu_layouts[r].items()
+            })
+
+    # 4. Wave load: each wave processes up to world layers (one per rank), reading the checkpoint once.
+    resident = {role: spec for role, spec in kernel.layout(bank_configs[0]).items() if spec.resident}
+    alphas = {role: torch.zeros(L * E, dtype=torch.float32) for role in resident}
+    threads = torch.get_num_threads()
+    torch.set_num_threads(max(1, threads // world))
+
+    def _run_waves() -> None:
+        # Keep temporary tensor views scoped inside this helper so mmap.close() sees zero exported pointers.
+        num_waves = (L + world - 1) // world
+        for w in range(num_waves):
+            my_layer = w * world + rank
+            wave_failure = None
+            try:
+                if my_layer < L:
+                    v_cnt = plan.vram_per_layer[my_layer]
+                    d_base = plan.dram_layer_base[my_layer]
+                    d_cnt = E - v_cnt
+                    if read_pieces is None:
+                        if d_cnt > 0:
+                            for dt in dram_targets:
+                                for role, t in dt.items():
+                                    _dummy_fill(role, t[d_base : d_base + d_cnt])
+                        if v_cnt > 0:
+                            for st in stage_targets:
+                                for role, t in st.items():
+                                    _dummy_fill(role, t[rank, :v_cnt])
+                        for a in alphas.values():
+                            a.view(L, E)[my_layer] = 1.0
+                    else:
+                        written = torch.zeros(E, dtype=torch.int32)
+                        for layer, e0, e1, piece in read_pieces([my_layer]):
+                            if layer != my_layer or not 0 <= e0 < e1 <= E or written[e0:e1].any():
+                                raise ValueError(
+                                    f"expert piece out of wave layer or repeated: layer {layer} (want {my_layer}), experts {e0}:{e1}"
+                                )
+                            written[e0:e1] = 1
+                            v_hi = min(e1, v_cnt)
+                            if e0 < v_hi:
+                                sub = piece if (e0 == 0 and v_hi == e1) else {k: v[: v_hi - e0] for k, v in piece.items()}
+                                got = {}
+                                for r in range(world):
+                                    out = {role: t[rank, e0:v_hi] for role, t in stage_targets[r].items()}
+                                    got = kernel.pack(slicing.slice_pieces(sub, placement.gpu[r]), gpu_configs[r], out)
+                                for role, values in got.items():
+                                    alphas[role][my_layer * E + e0 : my_layer * E + v_hi] = values.float()
+                            d_lo = max(e0, v_cnt)
+                            if d_lo < e1:
+                                off = d_lo - e0
+                                sub = piece if off == 0 else {k: v[off:] for k, v in piece.items()}
+                                d0 = d_base + (d_lo - v_cnt)
+                                d1 = d_base + (e1 - v_cnt)
+                                got = {}
+                                for bank, bcfg, dt in zip(placement.banks, bank_configs, dram_targets):
+                                    out = {role: t[d0:d1] for role, t in dt.items()}
+                                    got = kernel.pack(slicing.slice_pieces(sub, bank.interval), bcfg, out)
+                                for role, values in got.items():
+                                    alphas[role][my_layer * E + d_lo : my_layer * E + e1] = values.float()
+                        missing = (written == 0).nonzero().flatten().tolist()
+                        if missing:
+                            raise ValueError(f"wave layer {my_layer} missing {len(missing)} experts (first {missing[:4]})")
+            except BaseException as exc:
+                wave_failure = exc
+            _raise_any(group, wave_failure)
+
+            # Copy this wave's VRAM-destined experts H2D into this rank's GPU slots.
+            if v_max > 0:
+                my_stage = stage_targets[rank]
+                for k in range(world):
+                    wl = w * world + k
+                    if wl >= L:
+                        break
+                    vc = plan.vram_per_layer[wl]
+                    if vc <= 0:
+                        continue
+                    vb = plan.vram_layer_base[wl]
+                    for role, vt in vram_caches.items():
+                        vt[vb : vb + vc].copy_(my_stage[role][k, :vc])
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                dist.barrier(group)
+
+    try:
+        _run_waves()
+    finally:
+        torch.set_num_threads(threads)
+        stage_targets.clear()
+        gc.collect()
+        for b in attached_temp_bufs:
+            b.close()
+        if my_temp_arena is not None:
+            my_temp_arena.close()
+
+    for a in alphas.values():
+        dist.all_reduce(a, group=group)
+
+    # 5. Pin this rank's reduced DRAM arena (turn-taking when ranks share a NUMA bank).
+    bank = placement.bank_of(rank)
+    i = placement.banks.index(bank)
+    buf, addr, size = dram_mappings[i]
+    for turn in range(max(len(b.ranks) for b in placement.banks)):
+        failure = None
+        if bank.ranks.index(rank) == turn:
+            try:
+                host_register(addr, size)
+            except BaseException as exc:
+                failure = exc
+        _raise_any(group, failure)
+
+    logger.info(
+        f"low-ram expert banks: rank {rank} wave-loaded {L} layers into {len(placement.banks)} reduced DRAM bank(s) "
+        f"({size / 2**30:.2f} GiB on NUMA node {bank.node}, {plan.dram_ratio:.1%} of full) + {plan.vram_resident} VRAM slots"
+    )
+    dtypes = {role: spec.dtype for role, spec in resident.items()}
+    dram_tensors = dram_targets[i]
+    sources = {role: [dram_tensors[role]] * L for role in dram_tensors}
+    banks = ExpertBanks(
+        legacy_format_for(method.kind, kernel.name),
+        sources,
+        gate_up_alpha=alphas["gate_up_alpha"].to(device, dtypes["gate_up_alpha"]) if "gate_up_alpha" in alphas else None,
+        down_alpha=alphas["down_alpha"].to(device, dtypes["down_alpha"]) if "down_alpha" in alphas else None,
+        kind=method.kind,
+        kernel=kernel.name,
+        layout=kernel.layout(bank_configs[i]),
+        stored=bank.interval if bank.interval.width != slicing.intermediate else None,
+    )
+    load_result = LowRamLoadResult(
+        plan=plan,
+        vram_caches=vram_caches,
+        dram_banks=dram_tensors,
+        dram_host_banks={},
+    )
+    return banks, load_result
+
+
 __all__ = [
-    "SharedBank", "SharedBankArena", "arena_bytes", "attach_arena", "bind_to_node", "check_node_memory", "load_placed_expert_banks",
+    "SharedBank", "SharedBankArena", "arena_bytes", "attach_arena", "bind_to_node", "check_node_memory",
+    "load_placed_expert_banks", "load_placed_low_ram_expert_banks", "low_ram_arena_bytes",
 ]

@@ -45,6 +45,7 @@ std::unique_ptr<MoeFormat> make_gguf_format(const MoeParams& p, const FormatArgs
 std::unique_ptr<MoeFormat> make_gguf_scaled_format(const MoeParams& p, const FormatArgs& a);
 void set_ggml_cpu(uintptr_t addr);
 void bind_locked_fetch(pybind11::module_& m);
+void bind_low_ram_evict(pybind11::module_& m);
 
 namespace {
 
@@ -636,6 +637,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("enabled"))
       .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); });
   freetoken::cpu_moe::bind_locked_fetch(m);
+  freetoken::cpu_moe::bind_low_ram_evict(m);
   m.def("memops_probe", &GpuSync::probe, py::arg("stream"));
   m.def("kernel_io_probe", &freetoken::cpu_moe::KernelIo::probe, py::arg("stream"));
   m.def("host_func_capture_safe", &GpuSync::host_func_capture_safe);

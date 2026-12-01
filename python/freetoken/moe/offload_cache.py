@@ -225,6 +225,8 @@ class OffloadMoeCache:
         self._raw_banks = False
         # per bank, the ByteRuns of the GPU shard inside a wider source row (set_bank_sources); None = sources are the slot rows
         self.source_runs: dict | None = None
+        # Opt-in --moe-low-ram exclusive DRAM+VRAM state (moe/low_ram.py); None in standard mode.
+        self.low_ram = None
         # num_experts floor + nvfp4_marlin slot cap, shared with the runtime-rebuild path.
         self.validate_rebuild(self.cache_size, self.pool_sizes)
         assert not self.prefill_overlap or self.cache_size >= 2 * self.num_experts, (
@@ -604,6 +606,82 @@ class OffloadMoeCache:
         if self.prefill_overlap:
             self._init_prefill_overlap_buffers()
 
+    def set_low_ram_sources(
+        self,
+        load_result,
+        *,
+        source_runs: dict | None = None,
+        evict_mode: str | None = None,
+        d2h_engine: str | None = None,
+    ) -> None:
+        """Attach pre-populated exclusive VRAM caches and reduced unified DRAM banks (--moe-low-ram)."""
+        from freetoken.moe.host_banks import HostResidency
+        from freetoken.moe.legacy_format import canonical_role
+        from freetoken.moe.low_ram import LowRamDramState
+
+        plan = load_result.plan
+        assert len(self.pool_sizes) == 1, "--moe-low-ram requires a single unified slot pool"
+        assert self.cache_size == plan.cache_size, (self.cache_size, plan.cache_size)
+        self.prefill_overlap = plan.prefill_overlap
+        self._unpinned_layers = frozenset()
+        self.layer_residency = [HostResidency.PINNED.value] * self.num_layers
+        self.source_runs = None
+        if source_runs is not None:
+            runs = {canonical_role(name): r for name, r in source_runs.items()}
+            self.source_runs = {name: runs[canonical_role(name)] for name in self.bank_schema}
+
+        vram_by_role = {canonical_role(k): v for k, v in load_result.vram_caches.items()}
+        dram_by_role = {canonical_role(k): v for k, v in load_result.dram_banks.items()}
+        for name in self.bank_schema:
+            role = canonical_role(name)
+            self.bank_caches[name] = vram_by_role[role]
+            self.bank_sources[name] = [dram_by_role[role]] * self.num_layers
+        self.banks = [(self.bank_sources[n], self.bank_caches[n]) for n in self.bank_schema]
+        layout_tuple = tuple((self.bank_caches[n].dtype, tuple(self.bank_caches[n].shape[1:])) for n in self.bank_schema)
+        self.layouts = [layout_tuple]
+        self.layer_layout = [0] * self.num_layers
+        self._pad_bytes = [[0] * len(self.bank_schema)]
+        self._raw_banks = False
+        self._row_bytes = [[math.prod(shape) * dtype.itemsize for dtype, shape in layout_tuple]]
+        self._stage_bytes = [self.num_experts * r for r in self._row_bytes[0]]
+        self._slice_pools()
+        self._copy_blocks_per_bank = default_blocks_per_bank(self.device)
+        if self.prefill_overlap:
+            self._init_prefill_overlap_buffers()
+        self.low_ram = LowRamDramState(
+            self,
+            plan,
+            load_result.dram_banks,
+            decode_target=self.decode_target,
+            source_runs=self.source_runs,
+            evict_mode=evict_mode,
+            d2h_engine=d2h_engine,
+        )
+        if self.source_runs is not None:
+            self._build_low_ram_shard_plan()
+
+    def _build_low_ram_shard_plan(self) -> None:
+        """Shard copy descriptor for --moe-low-ram with --moe-host-pool numa (wide unified DRAM bank)."""
+        from freetoken.kernel.triton.shard_copy import copy_word
+
+        lr = self.low_ram
+        runs = [self.source_runs[name] for name in self.bank_schema]
+        wide = lr.dram_row_bytes
+        narrow = lr.vram_row_bytes
+        word = copy_word(
+            *narrow, *wide, *(v for r in runs for v in (r.offset, r.length, r.stride)),
+            *(t.data_ptr() for t in lr.vram_tensors),
+            *(t.data_ptr() for t in lr.dram_tensors),
+        )
+        self._shard_word = word
+        self._shard_runs = torch.tensor(
+            [v // word for v in narrow] + [v // word for v in wide]
+            + [r.offset // word for r in runs] + [r.length // word for r in runs]
+            + [r.stride // word for r in runs] + [int(r.zero) for r in runs],
+            dtype=torch.int64,
+            device=self.device,
+        ).view(6, -1)
+
     def _alloc_banks(self) -> None:
         for k, name in enumerate(self.bank_schema):
             if self._raw_banks:
@@ -791,6 +869,8 @@ class OffloadMoeCache:
         ``Engine.moe_offload_cache`` stay valid.
         """
         assert self.bank_sources, "set_bank_sources must run before rebuild"
+        if self.low_ram is not None:
+            raise ValueError("runtime cache rebuild is not supported with --moe-low-ram")
         sizes = [cache_size] if pool_sizes is None else list(pool_sizes)
         assert len(sizes) == len(self.pool_sizes) and sum(sizes) == cache_size and min(sizes) > 0, (sizes, cache_size)
         self.validate_rebuild(cache_size, sizes)
@@ -975,6 +1055,11 @@ class OffloadMoeCache:
         return self.layer_order[step + 1] if step + 1 < len(self.layer_order) else self.num_layers
 
     def begin_prefill(self) -> None:
+        if self.low_ram is not None:
+            self.low_ram.flush_evict(self)
+            if self.device.type == "cuda":
+                # Drain in-flight DMA evictions before pageable D2H ops (e.g. boolean indexing in invalidation).
+                torch.cuda.current_stream(self.device).synchronize()
         if not self.prefill_overlap:
             return
         self._prefill_buffer_layer = [None, None]
@@ -1016,6 +1101,9 @@ class OffloadMoeCache:
 
         def copy() -> None:
             self._invalidate_prefill_buffer(buffer_id, layer_id)
+            if self.low_ram is not None:
+                self._copy_prefill_low_ram(layer_id, buffer_id, overlap=True)
+                return
             if self.source_runs is not None:
                 from freetoken.kernel.triton.shard_copy import memcpy2d
 
@@ -1037,6 +1125,61 @@ class OffloadMoeCache:
 
         self._prefill_buffer_layer[buffer_id] = layer_id
         self._prefill_buffer_released[buffer_id] = False
+
+    def _copy_prefill_low_ram(self, layer_id: int, buffer_id: int, *, overlap: bool) -> None:
+        """Fill prefill staging buffer from exclusive VRAM hits (D2D) and unified DRAM rows (H2D)."""
+        from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+        from freetoken.moe.low_ram_kernels import prefill_partition_low_ram
+
+        lr = self.low_ram
+        prefill_partition_low_ram(self, layer_id)
+        d2d_bpb = 16 if overlap else 64
+        if lr._aligned_16:
+            fast_index_copy_multi_jit(
+                lr.stage_dev_ptrs[buffer_id],
+                lr.vram_dev_ptrs,
+                lr.feat_bytes,
+                lr.prefill_vram_dst,
+                lr.prefill_vram_src,
+                lr.prefill_vram_num,
+                blocks_per_bank=d2d_bpb,
+            )
+        else:
+            from freetoken.kernel import fast_index_copy_jit
+
+            for view, vram_t in zip(self.stage_views(layer_id, buffer_id), lr.vram_tensors):
+                if vram_t.numel() == 0:
+                    continue
+                fast_index_copy_jit(view, lr.prefill_vram_dst, vram_t, lr.prefill_vram_src, lr.prefill_vram_num)
+        if self.source_runs is not None:
+            from freetoken.kernel.triton.shard_copy import shard_copy
+
+            shard_copy(
+                lr.stage_dev_ptrs[buffer_id],
+                lr.dram_dev_ptrs,
+                self._shard_runs,
+                lr.prefill_dram_dst,
+                lr.prefill_dram_src,
+                lr.prefill_dram_num,
+                word=self._shard_word,
+            )
+        elif lr._aligned_16:
+            fast_index_copy_multi_jit(
+                lr.stage_dev_ptrs[buffer_id],
+                lr.dram_dev_ptrs,
+                lr.feat_bytes,
+                lr.prefill_dram_dst,
+                lr.prefill_dram_src,
+                lr.prefill_dram_num,
+                blocks_per_bank=self._copy_blocks_per_bank,
+            )
+        else:
+            from freetoken.kernel import fast_index_copy_jit
+
+            for view, dram_t in zip(self.stage_views(layer_id, buffer_id), lr.dram_tensors):
+                if dram_t.numel() == 0:
+                    continue
+                fast_index_copy_jit(view, lr.prefill_dram_dst, dram_t, lr.prefill_dram_src, lr.prefill_dram_num)
 
     def _hit_d2d_usable(self) -> bool:
         """Whether the hit-D2D split can serve this prefill; logs the first fallback.
@@ -1206,6 +1349,12 @@ class OffloadMoeCache:
             self.decode_freq[layer_id].scatter_add_(0, ids, torch.ones_like(ids))
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
+        if self.low_ram is not None:
+            from freetoken.moe.low_ram_kernels import ensure_experts_low_ram
+
+            self.low_ram.flush_evict(self)
+            ensure_experts_low_ram(self, layer_id, expert_ids)
+            return
         ensure_experts(self, layer_id, expert_ids)
 
     def ensure_experts_hybrid(
@@ -1234,6 +1383,11 @@ class OffloadMoeCache:
             # a locked layer fetches through the staging, so at most its rows per step
             (max_fetch, fraction), cap = self.locked_fetch.plan[layer_id], self.locked_fetch.max_fetch
         self._pending_fetch_cap = cap
+        if self.low_ram is not None:
+            from freetoken.moe.low_ram_kernels import ensure_experts_hybrid_low_ram
+
+            self.low_ram.flush_evict(self)
+            return ensure_experts_hybrid_low_ram(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
         return ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
 
     def materialize_layer(self, layer_id: int) -> None:
@@ -1241,12 +1395,32 @@ class OffloadMoeCache:
 
         self._pending_src_layer = layer_id
         self._pending_whole_layer = True
+        if self.low_ram is not None:
+            self.low_ram.flush_evict(self)
+            self._invalidate_prefill_buffer(0, layer_id)
+            return
         materialize_layer(self, layer_id)
+
+    def after_hybrid_sync(self) -> None:
+        """Launch deferred low-ram DtoH writebacks after CPU MoE GEMV completes (quiet DRAM window)."""
+        if self.low_ram is not None and self.low_ram._dtoh_deferred:
+            self.low_ram.launch_evict(self)
+
+    def flush_evict(self) -> None:
+        """Join any in-flight low-ram DtoH writeback onto the current stream (graph-safe)."""
+        if self.low_ram is not None:
+            self.low_ram.flush_evict(self)
 
     def reset(self) -> None:
         from freetoken.moe.offload_kernels import reset_cache
 
-        reset_cache(self)
+        if self.low_ram is not None:
+            from freetoken.moe.low_ram_kernels import reset_low_ram_cache
+
+            self.low_ram.flush_evict(self)
+            reset_low_ram_cache(self)
+        else:
+            reset_cache(self)
         # Per-expert recency is not cache_size-shaped, so reset_cache leaves it alone; wipe
         # it here so a new sequence starts with cold hybrid fetch priorities.
         self.expert_recency.fill_(-1)
@@ -1263,6 +1437,8 @@ class OffloadMoeCache:
         self.stat_active_layer.zero_()
         self.stat_fetched_layer.zero_()
         self.stat_steps_layer.zero_()
+        if self.low_ram is not None:
+            self.low_ram.stat_evictions.zero_()
 
     def record_decode_stats(self, layer_id: int) -> None:
         """No-op: ``ensure_experts`` accumulates into ``lru_stats`` inside its own launch.
@@ -1272,6 +1448,9 @@ class OffloadMoeCache:
         """
 
     def decode_miss_stats(self) -> dict:
+        if self.low_ram is not None and self.device.type == "cuda":
+            # Avoid synchronous pageable D2H (.item) while a DMA-evicting graph is in flight on the stream.
+            torch.cuda.current_stream(self.device).synchronize()
         if self.decode_target == "hybrid":
             active = int(self.stat_active.item())
             missing = int(self.stat_missing.item())
@@ -1279,7 +1458,7 @@ class OffloadMoeCache:
         else:
             active, missing, calls = (int(x) for x in self.lru_stats.sum(0))
         fetched = int(self.stat_fetched.item())
-        return {
+        out = {
             "layer_calls": calls,
             "active_per_layer": (active / calls) if calls else 0.0,
             "missing_per_layer": (missing / calls) if calls else 0.0,
@@ -1293,9 +1472,15 @@ class OffloadMoeCache:
             "prefill_hit_rows": self.prefill_hit_rows,
             "prefill_rows": self.prefill_total_rows,
         }
+        if self.low_ram is not None:
+            evictions = int(self.low_ram.stat_evictions.sum().item())
+            out["evictions_per_layer"] = (evictions / calls) if calls else 0.0
+        return out
 
     def decode_stats_line(self) -> str | None:
         """Decode stats since the last call by layer group (pinned, locked with slots, CPU-only), as one log line; zeroes the counters."""
+        if self.low_ram is not None and self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
         if self.decode_target == "hybrid":
             rows = torch.stack([self.stat_steps_layer, self.stat_active_layer, self.stat_missing_layer, self.stat_fetched_layer], 1).tolist()
         else:
@@ -1324,6 +1509,8 @@ class OffloadMoeCache:
         lists indexed by MoE-layer id: missing/active experts per step and the realized
         miss_rate (missing/active) -- i.e. how cacheable each layer's routing actually was
         under the running LRU. Reads device tensors once (no per-step host sync)."""
+        if self.low_ram is not None and self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
         if self.decode_target == "hybrid":
             steps = self.stat_steps_layer.tolist()
             missing = self.stat_missing_layer.tolist()
@@ -1383,6 +1570,9 @@ class OffloadMoeCache:
         assert self.banks, "set_bank_sources must register the banks first"
         layer_id = self._pending_src_layer
         assert layer_id is not None, "no staged misses (ensure_experts/materialize_layer first)"
+        if self.low_ram is not None:
+            self._copy_missing_low_ram(layer_id)
+            return
         if self.source_runs is not None:
             if self._pending_whole_layer:  # materialize: the whole layer into staging buffer 0, row == expert id
                 from freetoken.kernel.triton.shard_copy import memcpy2d
@@ -1439,6 +1629,48 @@ class OffloadMoeCache:
                 self.src_indices,
                 self.num_indices,
             )
+
+    def _copy_missing_low_ram(self, layer_id: int) -> None:
+        lr = self.low_ram
+        if self._pending_whole_layer:
+            self._copy_prefill_low_ram(layer_id, 0, overlap=False)
+            return
+        if lr.evict_mode in ("concurrent", "sync"):
+            lr.launch_evict(self)
+        else:
+            lr._dtoh_deferred = True
+        if self.source_runs is not None:
+            from freetoken.kernel.triton.shard_copy import shard_copy
+
+            shard_copy(
+                lr.vram_dev_ptrs,
+                lr.dram_dev_ptrs,
+                self._shard_runs,
+                self.evict_slots,
+                self.src_indices,
+                self.num_indices,
+                word=self._shard_word,
+            )
+            return
+        if lr._aligned_16:
+            from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+
+            fast_index_copy_multi_jit(
+                lr.vram_dev_ptrs,
+                lr.dram_dev_ptrs,
+                lr.feat_bytes,
+                self.evict_slots,
+                self.src_indices,
+                self.num_indices,
+                blocks_per_bank=self._copy_blocks_per_bank,
+            )
+            return
+        from freetoken.kernel import fast_index_copy_jit
+
+        for dram_t, vram_t in zip(lr.dram_tensors, lr.vram_tensors):
+            if vram_t.numel() == 0:
+                continue
+            fast_index_copy_jit(vram_t, self.evict_slots, dram_t, self.src_indices, self.num_indices)
 
 
 def _layers(n: int) -> str:
