@@ -1,6 +1,6 @@
 # Design: Per-Pool `--moe-low-ram` for GGUF and Mixed-Format Checkpoints
 
-> Status: Proposed design for review and implementation. Builds on `docs/low-ram-expert-cache.md` (single-pool `--moe-low-ram`) and FreeToken's per-format slot pools (PR #690 / #700).
+> Status: Implemented and verified on `feat/low-ram-gguf`. Builds on `docs/low-ram-expert-cache.md` (single-pool `--moe-low-ram`) and FreeToken's per-format slot pools (PR #690 / #700).
 
 ## 1. Motivation & Scope
 
@@ -144,15 +144,17 @@ Add two small helpers alongside `load_gguf_expert_banks`:
    - Reads **only** `gguf_tensor_index(model_path)` (zero tensor bytes read).
    - Returns `(quant_format, meta_sources, layer_tags, row_tail_bytes)` with zero-byte `device="meta"` tensors matching the exact shapes and dtypes `load_gguf_expert_banks` would allocate.
    - This lets `Engine._init_low_ram_offload_moe_cache` run `layer_slot_bytes`, `group_layers`, `stage_floor`, `_resolve_auto_moe_cache_size`, `split_slots`, and `plan_low_ram_pools` **before allocating a single byte of DRAM or VRAM**.
-2. `load_low_ram_gguf_expert_banks(model_path, *, first_layer=0, plan, vram_pool_views, dummy=False)`:
+2. `load_low_ram_gguf_expert_banks(model_path, num_layers, *, first_layer=0, plan, device, dummy=False)`:
    - Allocates one unpadded unified `HostBank` per `(pool, role)` of shape `(ps.dram_total, *row_shape)` and pins after all layers fill.
+   - Streams routed-expert weights directly from the GGUF file via **`os.preadv` (fallback `os.pread`) in 64 MiB chunks** (`_pread_into` / `_pread_tensor`) rather than faulting `gguf_reader`'s `mmap` (`_expert_rows`):
+     - Under Linux `mmap`, `posix_fadvise(POSIX_FADV_DONTNEED)` cannot evict pages still mapped in the process's VMA, which caused baseline `load_gguf_expert_banks` to accumulate `146–177 GiB` of file-backed `RssFile` on top of the `137–159 GiB` anonymous/shmem `HostBank`s (`VmHWM = 285.8 GiB` on DeepSeek-V4 GGUF and `341.4 GiB` on GLM-5.3 GGUF).
+     - Direct `os.preadv` reads straight into `HostBank` slices (zero intermediate Python `bytes` copy for single-tensor `gate_up` and `down`, 64 MiB bounded staging for split `gate`/`up` or float-cast layers), followed by `os.posix_fadvise(..., POSIX_FADV_DONTNEED)` per tensor, keeping `RssFile < 0.6 GiB` and loading faster than `mmap`.
    - Iterates `layer = 0..L-1`:
      - Looks up `p = pool_of_layer[layer]`, `v_cnt = ps.vram_per_layer[layer]`, `v_base = ps.vram_layer_base[layer]`, `d_base = ps.dram_layer_base[layer]`.
-     - Copies `[:v_cnt]` directly into `vram_pool_views[p][role][v_base : v_base + v_cnt]` (via a small reusable staging tensor if needed so non-contiguous `gate` + `up` pack cleanly before H2D).
-     - Copies `[v_cnt:]` directly into `dram_banks[p][role][d_base : d_base + (E - v_cnt)]`.
+     - Reads `[:v_cnt]` via `_pread_tensor` and copies directly into `vram_pool_views[p][role][v_base : v_base + v_cnt]`.
+     - Reads `[v_cnt:]` directly into `dram_banks[p][role][d_base : d_base + (E - v_cnt)]` (zero-copy `os.preadv` when contiguous + dtype-matched; 64 MiB chunked `_pread_tensor` otherwise).
      - Copies `global` scales and `gate_up_bias` / `down_bias` identically for `[:v_cnt]` -> VRAM and `[v_cnt:]` -> DRAM.
-     - Calls `_drop_page_cache(info)` immediately after each layer so OS page cache stays bounded.
-   - Calls `_reader.cache_clear()` + `gc.collect()` after loading finishes so cached GGUF `np.memmap` PTEs do not remain charged to process `VmRSS`.
+   - Calls `_reader.cache_clear()` + `gc.collect()` after loading finishes so dense-weight `np.memmap` PTEs from `_load_weights` are also released from process `VmRSS`.
    - Returns `(ExpertBanks, LowRamLoadResult)` where `ExpertBanks.sources[role][l]` points to `dram_banks[pool_of_layer[l]][role]`.
 
 ### 4.5 `python/freetoken/moe/cpu_executor.py`
@@ -173,6 +175,9 @@ In `_init_low_ram_offload_moe_cache`:
 - Check pin budget against the sum of reduced per-pool DRAM bytes.
 - Stream weights into VRAM + reduced per-pool DRAM banks via the matching loader (GGUF streaming loader, mixed-format streaming loader, or existing single-format / `SplitExperts` loader).
 
+### 4.7 Companion Fix: Column-Blocked `df11_compress` (`python/freetoken/kernel/triton/df11.py`)
+Serving `glm53-nvfp4.gguf` (`16.68 GiB` BF16/F32 dense weights + `159.47 GiB` NVFP4 experts) on a single 23 GiB L4 requires `--online-quant df11 --embed-weights host --online-quant-modules model.language_model.layers.*` so dense weights fit in `~11.3 GiB` VRAM and leave room for the MoE staging + exclusive cache. Previously, `df11_compress` allocated ~13 full-size `int64` intermediates simultaneously, spiking VRAM by `~10.8 GiB` on GLM-5.3's widest fused KDA `in_proj` (`(24896, 4096)`, `194.5 MiB` BF16) and OOMing a 23 GiB L4 during `finalize_quant`. Column-blocking `df11_compress` (`col_block=16384`, mirroring `df11_compress_rows`) produces bit-for-bit identical DF11 bundles while cutting peak compression VRAM on `(24896, 4096)` from `~10.8 GiB` to **`1.02 GiB`**.
+
 ---
 
 ## 5. Optional Follow-Up: FTW Checkpoints (Separate Small PR)
@@ -183,12 +188,37 @@ Supporting single-GPU FTW checkpoints under `--moe-low-ram` is orthogonal and sm
 
 ---
 
-## 6. Verification Plan
+## 6. Verification & Real-Hardware Benchmarks (`l48-1`)
 
-1. **Synthetic multi-pool unit tests** (extending `tests/moe/test_low_ram.py`):
-   - Two-pool and three-pool heterogeneous `uint8` raw-bank caches with distinct `_row_bytes` AND non-zero `_pad_bytes` (simulating `Q6_K` + `Q4_K` + `Q3_K` GGUF, including a leading pool partially covered by staging `S_0 > 0`, a trailing pool with `S_1 == 0`, and a tight swallowed pool with `exclusive_p == 0` degrading to inclusive).
-   - Verify exact decode + prefill output parity against standard multi-pool `OffloadMoeCache`, CUDA graph capture/replay, non-destructive `reset()`, and `verify_invariants()` across both `offload` and `hybrid` strategies.
-2. **Real GGUF checkpoint test on `l48-1`**:
-   - Serve a mixed-quant MoE GGUF (e.g., `Q4_K_M` or `IQ4_XS` of `gpt-oss-20b`, `Qwen3-30B-A3B`, or `DeepSeek-V4`) under both `--moe-strategy offload` and `--moe-strategy hybrid`, comparing baseline vs `--moe-low-ram` on greedy token parity, `VmRSS` / peak `VmHWM`, prefill latency, and decode tok/s.
-3. **Regression suite**:
-   - `tests/moe/test_low_ram.py`, `tests/moe/test_low_ram_multi_gpu.py`, `tests/moe/test_mixed_expert_formats.py`, `tests/moe/test_offload.py`, `tests/engine/`.
+### 6.1 Unit & Regression Suite (`l48-1`, `CUDA_VISIBLE_DEVICES=1,2`)
+- **`154 passed, 0 failed, 0 errors`** (`47 skipped` for missing local HF checkpoints) across:
+  - `tests/moe/test_low_ram.py` (including `test_plan_low_ram_pools_geometry_and_safety`, `test_low_ram_multi_pool_raw_banks_byte_integrity` covering 3-pool swallowed + overlapped + trailing `S_2 == 0` with non-zero MMQ tail pads across offload & hybrid and `prefill_overlap` False/True, and `test_low_ram_gguf_multi_pool_pread_loader` testing real-file 3-pool `Q4_K`/`NVFP4` + `Q8_0` fused + `F16` float-cast GGUF loading via `os.preadv` with zero weight `mmap` touches in both `gguf` and `gguf_scaled` modes).
+  - `tests/kernels/test_df11.py` (CPU + CUDA bit-exact parity of column-blocked `df11_compress`).
+  - `tests/moe/test_low_ram_multi_gpu.py` (12/12 TP=2 offload/hybrid, rank/numa, FP4/NVFP4), `tests/moe/test_mixed_expert_formats.py`, `tests/moe/test_offload.py`, `tests/engine/test_cache_budget.py`, `tests/engine/test_moe_cpu_layers.py`, `tests/models/test_quant_config.py`.
+
+### 6.2 DeepSeek-V4-Flash GGUF (`dsv4-0731-mxfp4.gguf`, 1x 23 GiB L4, 48-core CPU)
+- **Model:** 156 GB file, 43 MoE layers (`blk.0..42`), `E=256` `MXFP4` experts/layer (`11,008` total, `137.06 GiB` full banks), `fmt=gguf`, `top_k=6`, `moe_cache_auto` -> `cache_size=601` (`stage=256`, `prefill_overlap=False` under low-ram).
+- **Prompt:** 31-token prompt, `temperature=0.0`, 64-token decode (`CUDA graph bs=1`).
+
+| Config | DRAM slots | Expert DRAM | `VmHWM` | `VmRSS` | Prefill (ms) | Decode (tok/s) | Evict/layer | Greedy 32-tok parity |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `offload` baseline | 11,008 | 137.06 GiB | 285.76 GiB | 285.57 GiB | 3,382.8 | 4.82 | 0.000 | reference |
+| `offload` `--moe-low-ram` | 10,687 | 133.07 GiB (-3.99 GiB) | **144.35 GiB** (-141.4 GiB) | **135.99 GiB** (-149.6 GiB) | 3,356.1 | 4.51 (-6.4%) | 1.698 | **32/32 exact** |
+| `hybrid` baseline (47c CPU) | 11,008 | 137.06 GiB | 285.74 GiB | 285.54 GiB | 3,359.3 | 9.19 | 0.000 | 10/32 vs offload (CPU/GPU tie) |
+| `hybrid` `--moe-low-ram` (47c CPU) | 10,675 | 132.92 GiB (-4.15 GiB) | **144.21 GiB** (-141.5 GiB) | **135.88 GiB** (-149.7 GiB) | 3,260.3 | 8.38 (-8.8%) | 0.540 | **32/32 vs offload** (10/32 vs hyb base) |
+
+### 6.3 GLM-5.3-Flash GGUF (`glm53-nvfp4.gguf`, 1x 23 GiB L4, 48-core CPU)
+- **Model:** 189 GB file, 42 MoE layers (`blk.3..44`, `first_layer=3`), `E=288` `NVFP4` experts/layer + per-expert `.scale` (`12,096` total, `159.47 GiB` full banks), `fmt=gguf_scaled`, `top_k=8`.
+- **Flags (both baseline & low-ram):** `--online-quant df11 --embed-weights host --online-quant-modules model.language_model.layers.* --no-moe-prefill-overlap`, `moe_cache_auto` -> `cache_size=481` (`stage=288`, `num_pages=137`).
+
+| Config | DRAM slots | `RssShmem` (HostBanks+Embed) | `RssFile` | `VmHWM` | `VmRSS` | Prefill (ms) | Decode (tok/s) | Evict/layer | Greedy 32-tok parity |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `offload` baseline | 12,096 | 160.67 GiB | 176.84 GiB | 341.38 GiB | 341.38 GiB | 15,066.0 | 2.09 | 0.000 | reference |
+| `offload` `--moe-low-ram` | 11,935 | **158.54 GiB** (-2.13 GiB) | **0.58 GiB** | **179.57 GiB** (-161.8 GiB) | **162.99 GiB** (-178.4 GiB) | 14,669.0 | 2.03 (-2.9%) | 2.069 | **32/32 exact** |
+| `hybrid` baseline (47c CPU) | 12,096 | 160.67 GiB | 176.84 GiB | 341.42 GiB | 341.39 GiB | 14,394.7 | 3.80 | 0.000 | reference |
+| `hybrid` `--moe-low-ram` (47c CPU) | 11,919 | **158.33 GiB** (-2.34 GiB) | **0.58 GiB** | **179.36 GiB** (-162.1 GiB) | **162.78 GiB** (-178.6 GiB) | 16,465.8* | 2.64* | 0.354 | **32/32 exact** |
+
+*Notes:*
+- On both models, `verify_invariants(cache)` passed after prefill + 64-token decode on every `--moe-low-ram` run, and `RssShmem` reduction (`-2.13 GiB` offload, `-2.34 GiB` hybrid on GLM-5.3) matches the planned exclusive-VRAM expert DRAM savings (`-2.12 GiB` / `-2.33 GiB`) to `0.01 GiB`. Larger-VRAM GPUs (e.g., 48–96 GiB) scale the exclusive VRAM savings linearly with `cache_size - stage_slots`.
+- With `os.preadv`, `glm53_gguf_hyb_lr` loaded in `222.8 s` vs `245.4 s` baseline (`-9.2%` faster load) while eliminating `176.3 GiB` of file-backed `mmap` `RssFile`.
+- On `glm53_gguf_hyb_lr`, both prefill (`16.47 s` vs `14.39 s`, `+14.4%`) and 47-core hybrid decode (`2.64` vs `3.80 tok/s`) were slower than `glm53_gguf_hyb_base` despite fewer misses (`5.12` vs `5.22`) and minimal evictions (`0.354`/layer); single-GPU `HostBank` does not call `mbind`, so unpinned first-touch allocation on dual-socket `l48-1` (212 GiB/NUMA node) after the prior baseline run's 177 GiB page cache can spill part of the 157 GiB bank across NUMA nodes.
