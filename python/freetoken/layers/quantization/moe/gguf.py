@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from ..ggml_types import NVFP4, float_dtype, is_quantized, row_bytes, type_name
+from ..ggml_types import NVFP4, float_dtype, is_quantized, max_slots_32bit, row_bytes, type_name
 from ..registry import LayerKind, register_method
 from ..scheme import QuantKind, gguf_types
 from .base import BankSpec, ExpertView, MoEConfig, MoEKernel, MoEMethod, gated_epilogue_reason, is_resident, limit_or_inf
@@ -86,6 +86,17 @@ class GgmlMoEKernel(MoEKernel):
     def piece_axes(self, cfg: MoEConfig) -> None:
         # ggml rows pack I in super-blocks whose byte size is not proportional to their width
         return None
+
+    def slot_limit(self, cfg: MoEConfig) -> int | None:
+        # ggml MMQ / MMVQ index weight blocks from the bank base pointer with signed 32-bit ints (ggml_ops.cu)
+        gate_up, down = expert_types(cfg)
+        i, h = cfg.local_intermediate, cfg.hidden
+        limits = [
+            max_slots_32bit(t, rows, k)
+            for t, rows, k in ((gate_up, 2 * i, h), (down, h, i))
+            if is_quantized(t)
+        ]
+        return min(limits) if limits else None
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         gate_up, down = expert_types(cfg)

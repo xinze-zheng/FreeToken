@@ -56,6 +56,14 @@ def mmq_tail_bytes(ggml_type: int, k: int) -> int:
     return 0 if rem == 0 or not is_quantized(ggml_type) else row_bytes(ggml_type, MATRIX_ROW_PADDING - rem)
 
 
+def max_slots_32bit(ggml_type: int, rows: int, k: int) -> int:
+    """Max experts a packed [E, rows, K] ggml bank can hold within MMQ / MMVQ's signed 32-bit block offsets."""
+    block, size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(ggml_type)]
+    blocks_per_slot = rows * (k // block)
+    tail_blocks = mmq_tail_bytes(ggml_type, k) // size
+    return ((1 << 31) - 1 - tail_blocks) // blocks_per_slot
+
+
 @dataclass(frozen=True)
 class Segment:
     """A run of consecutive fused parts that share one ggml type: one packed matrix and one GEMM."""
@@ -115,5 +123,5 @@ def has_expert_scales(tensor_types: dict[str, int]) -> bool:
 
 __all__ = [
     "MATRIX_ROW_PADDING", "NVFP4", "Segment", "float_dtype", "has_expert_scales", "has_weight_scale", "is_quantized", "mmq_tail_bytes",
-    "pad_rows", "row_bytes", "scale_name", "segment_param", "segments", "type_name",
+    "max_slots_32bit", "pad_rows", "row_bytes", "scale_name", "segment_param", "segments", "type_name",
 ]

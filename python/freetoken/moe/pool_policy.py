@@ -48,13 +48,19 @@ def group_layers(scope: str, layouts: list, slot_bytes: list[int]) -> list[list[
     return sorted(pools, key=lambda layers: (-slot_bytes[layers[0]], layers[0]))
 
 
-def make_pools(groups: list[list[int]], num_experts: int, min_num_slots: int, slot_limit: int | None) -> list[PoolSpec]:
-    """Each group's slot range: at least ``min_num_slots``, at most one slot per expert of its layers and the kernel's ``slot_limit``."""
+def make_pools(
+    groups: list[list[int]],
+    num_experts: int,
+    min_num_slots: int,
+    slot_limit: int | list[int | None] | tuple[int | None, ...] | None,
+) -> list[PoolSpec]:
+    """Each group's slot range: at least ``min_num_slots``, at most one slot per expert of its layers and the kernel's ``slot_limit`` (scalar or per-pool)."""
     pools = []
-    for layers in groups:
+    for p, layers in enumerate(groups):
         max_num_slots = len(layers) * num_experts
-        if slot_limit is not None:
-            max_num_slots = min(max_num_slots, slot_limit)
+        lim = slot_limit[p] if isinstance(slot_limit, (list, tuple)) else slot_limit
+        if lim is not None:
+            max_num_slots = min(max_num_slots, lim)
         pools.append(PoolSpec(tuple(layers), min(min_num_slots, max_num_slots), max_num_slots))
     return pools
 
