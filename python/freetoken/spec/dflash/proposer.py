@@ -236,6 +236,7 @@ class DFlashProposer(Proposer):
         def draft(bs: int) -> None:
             for out, got in zip(self._out, self._draft(*(t[:bs] for t in self._in))):
                 out[:bs].copy_(got)
+            ctx.flush_moe_evict()
 
         def inject(bs: int) -> None:
             n = bs * self.block

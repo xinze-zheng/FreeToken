@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, ClassVar, List, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, List, NamedTuple
 
 import torch
 
@@ -42,6 +42,14 @@ class DraftContext(NamedTuple):
     slot_states: dict[str, torch.Tensor]
     # the engine's target KV pool, always populated by SpecRunner.attach; a read-only draft reads through it
     kv_cache: BaseKVCachePool
+    # the target's MoE offload cache when present; proposers sharing it flush async evictions before graph capture ends
+    moe_offload_cache: Any = None
+
+    def flush_moe_evict(self) -> None:
+        """Join any in-flight offload-cache async eviction onto the current stream (graph-safe no-op when unused)."""
+        cache = self.moe_offload_cache
+        if cache is not None and hasattr(cache, "flush_evict"):
+            cache.flush_evict()
 
 
 class Proposer:
