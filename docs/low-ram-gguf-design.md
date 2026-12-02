@@ -313,3 +313,9 @@ Evaluated across two 96 GiB RTX PRO 6000 host tiers:
 - **Host RAM reduction scales directly with VRAM capacity:** on 96 GiB PRO 6000, `--moe-low-ram` cuts `RssShmem` by **`44.3–66.4 GiB`** (`-32%` to `-49%`) and total `VmHWM` on 146 GiB GGUFs from **`171.6–171.8 GiB`** (pegged against the 176 GiB spot VM limit) down to **`80.5–104.0 GiB`** (`-68` to `-91 GiB`).
 - **Hybrid decode is frequently faster under `--moe-low-ram`** (`+156%` on `Qwen3.5-35B-A3B`, `+38.9%` / `+6.7%` on `Gemma-4-26B-A4B`, **`+44.0%`** on `GLM-5.3-Flash-NVFP4`, **`+16.2%`** on 3-pool `GLM-5.3-Flash-UD-IQ4_XS`), because protecting exclusive VRAM-resident experts across prefill keeps the VRAM cache hot (`62%–96%` hit rate vs `31%–45%` baseline) instead of forcing prefill to clobber decode slots.
 - **Load-time trade-off on cloud block storage:** single-threaded `os.preadv` + `POSIX_FADV_DONTNEED` eliminates all `mmap` `RssFile` bloat (`0.58 GiB` vs `29–177 GiB`) and loads faster than `mmap` on local NVMe (`l48-1`), while reading cold at `~350–450 MB/s` (`302–431 s` vs `136–138 s` cached `mmap`) on GCP PD-SSD (`/mnt/models`). Parallelizing `load_low_ram_gguf_expert_banks` over layers with bounded concurrency is a straightforward future speedup.
+
+![Multi-Pool Low-RAM Layout](assets/low-ram-multi-pool-layout.png)
+
+![Host RAM Footprint](assets/low-ram-gguf-host-ram.png)
+
+![Decode Throughput and Prefill Latency](assets/low-ram-gguf-perf.png)
