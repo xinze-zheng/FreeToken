@@ -86,13 +86,21 @@ class SpecRunner:
         self.proposer.attach(DraftContext(
             page_table=engine.page_table, num_pages=engine.num_pages, device=engine.device,
             stream=engine.stream, dummy_req=engine.dummy_req, slot_states=states, kv_cache=engine.kv_cache,
+            moe_offload_cache=getattr(engine, "moe_offload_cache", None),
         ))
 
     def detach(self, *, keep_kv: bool) -> None:
         self.proposer.detach(keep_kv=keep_kv)
 
+    def _flush_moe_evict(self) -> None:
+        cache = getattr(self.engine, "moe_offload_cache", None) if self.engine is not None else None
+        if cache is not None and hasattr(cache, "flush_evict"):
+            cache.flush_evict()
+
     def capture_graphs(self, bs_list: List[int], pool) -> None:
+        self._flush_moe_evict()
         self.proposer.capture_graphs(bs_list, pool)
+        self._flush_moe_evict()
 
     def feature_sink(self, batch: Batch) -> FeatureSink | None:
         return self.proposer.feature_sink(batch)
@@ -105,6 +113,7 @@ class SpecRunner:
         rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, self.device)
         cols = make_device_tensor([r.cached_len for r in reqs], torch.int64, self.device)
         self._proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
+        self._flush_moe_evict()
         cols = cols.unsqueeze(1) + 1 + torch.arange(self.k, device=self.device)
         token_pool[rows.unsqueeze(1), cols] = self._proposal.draft_token_ids.to(token_pool.dtype)
 
