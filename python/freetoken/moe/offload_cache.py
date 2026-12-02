@@ -167,7 +167,7 @@ class OffloadMoeCache:
     hybrid_fetch_fraction: list[float] | None = None
     # bank layout from the expert kernel (a BankSpec per role); when given it replaces the _BANK_SCHEMAS lookup and the slot cap comes from max_slots
     layout: dict | None = None
-    max_slots: int | None = None
+    max_slots: int | list[int | None] | None = None
     # Per-layer kernel layouts for experts of several formats (replaces ``layout``). The banks are the union of their roles;
     # a layer whose kernel reads no such role carries a zero-byte [num_experts, 0] uint8 placeholder (see placeholder_bank).
     layer_layouts: list[dict] | None = None
@@ -893,7 +893,15 @@ class OffloadMoeCache:
         # decode kernels see one pool's slots, so the cap applies per pool
         largest = cache_size if pool_sizes is None else max(pool_sizes)
         what = f"moe_cache_size={cache_size}" if largest == cache_size else f"a MoE slot pool of {largest} slots"
-        if self.max_slots is not None and largest > self.max_slots:
+        if isinstance(self.max_slots, (list, tuple)):
+            sizes = [cache_size] if pool_sizes is None else pool_sizes
+            for p, (sz, lim) in enumerate(zip(sizes, self.max_slots)):
+                if lim is not None and sz > lim:
+                    raise ValueError(
+                        f"MoE slot pool {p} of {sz} slots exceeds the expert kernel's slot limit of {lim}; "
+                        f"pass --moe-cache-size {lim} or less, or let the default kernel serve the experts"
+                    )
+        elif self.max_slots is not None and largest > self.max_slots:
             raise ValueError(
                 f"{what} exceeds the expert kernel's slot limit of {self.max_slots}; "
                 f"pass --moe-cache-size {self.max_slots} or less, or let the default kernel serve the experts"

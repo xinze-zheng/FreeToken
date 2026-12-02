@@ -706,3 +706,55 @@ def test_low_ram_gguf_multi_pool_pread_loader(tmp_path, monkeypatch, scaled: boo
             dr = plan.pools[p].dram_resident
             if dr > 0:
                 assert torch.all(dummy_res.pool_dram_banks[p]["global"][:dr] == 1.0)
+
+
+def test_ggml_slot_limit_and_per_pool_caps():
+    """GgmlMoEKernel.slot_limit enforces MMQ/MMVQ's 32-bit block cap per pool without over-clamping wider-block pools."""
+    from freetoken.layers.quantization.ggml_types import max_slots_32bit
+    from freetoken.layers.quantization.moe.base import MoEConfig
+    from freetoken.layers.quantization.moe.gguf import GgmlMoEKernel
+    from freetoken.layers.quantization.scheme import QuantKind, QuantScheme, WeightDesc
+    from freetoken.moe.offload_cache import OffloadMoeCache
+    from freetoken.moe.pool_policy import make_pools, split_slots
+    from freetoken.third_party import gguf as gguf_lib
+
+    MXFP4 = int(gguf_lib.GGMLQuantizationType.MXFP4)
+    IQ3_S = int(gguf_lib.GGMLQuantizationType.IQ3_S)
+    IQ4_XS = int(gguf_lib.GGMLQuantizationType.IQ4_XS)
+    Q8_0 = int(gguf_lib.GGMLQuantizationType.Q8_0)
+    BF16 = int(gguf_lib.GGMLQuantizationType.BF16)
+
+    def _mk_cfg(gu_t: int, dn_t: int, hidden: int = 4096, inter: int = 2048) -> MoEConfig:
+        scheme = QuantScheme(
+            QuantKind.GGUF,
+            WeightDesc(elem=f"ggml:{gu_t},{gu_t},{dn_t}", group=None, scale=None),
+            ("gate_up", "down"),
+        )
+        return MoEConfig(num_experts=256, hidden=hidden, intermediate=inter, top_k=6, scheme=scheme)
+
+    kern = GgmlMoEKernel()
+    # DeepSeek-V4-Flash MXFP4 (QK=32, 4096x2048): 4096 * (4096/32) = 524,288 blocks/slot -> floor((2^31-1)/524288) = 4095
+    assert kern.slot_limit(_mk_cfg(MXFP4, MXFP4)) == 4095
+    assert max_slots_32bit(MXFP4, 4096, 4096) == 4095
+    # GLM-5.3-Flash IQ3_S/IQ4_XS (QK=256, 4096x2048): 4096 * (4096/256) = 65,536 blocks/slot -> 32,767
+    assert kern.slot_limit(_mk_cfg(IQ3_S, IQ4_XS)) == 32767
+    # Pure float GGUF experts run on bf16 fused MoE (no ggml 32-bit block cap)
+    assert kern.slot_limit(_mk_cfg(BF16, BF16)) is None
+    # Q8_0 (QK=32) layer in mixed pool has 4095 cap
+    assert kern.slot_limit(_mk_cfg(Q8_0, Q8_0)) == 4095
+
+    # Mixed-pool GGUF: pool 0 has Q8_0 (cap 4095, 1 layer -> 288 max), pool 1 has IQ3_S (cap 32767, 39 layers -> 11232 max).
+    pools = make_pools([[0], list(range(1, 40))], num_experts=288, min_num_slots=8, slot_limit=[4095, 32767])
+    assert [p.max_num_slots for p in pools] == [288, 39 * 288]
+    assert split_slots(6691, pools) == [168, 6523]
+
+    # OffloadMoeCache.validate_rebuild enforces per-pool limits without rejecting pool 1 > pool 0's cap.
+    cache = OffloadMoeCache.__new__(OffloadMoeCache)
+    cache.num_experts = 288
+    cache.max_slots = [4095, 32767]
+    cache.layout = None
+    cache.quant_format = "gguf"
+    cache._raw_banks = False
+    cache.validate_rebuild(6691, [168, 6523])
+    with pytest.raises(ValueError, match="MoE slot pool 0"):
+        cache.validate_rebuild(6691, [4096, 2595])

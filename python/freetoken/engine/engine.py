@@ -969,7 +969,9 @@ class Engine:
                 f"--moe-cache-split {config.moe_cache_split} is ignored: all MoE layers share one slot pool "
                 f"(--moe-cache-scope per-layer gives each layer its own)"
             )
-        self._moe_slot_limit = _slot_limit(layer_methods) if layer_methods is not None else (method.slot_limit() if method is not None else None)
+        self._moe_slot_limit = _pool_slot_limits(
+            self._moe_pool_groups, layer_methods if layer_methods is not None else offload_layer_methods(self.model), method
+        )
         # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's decode step
         pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
         size_cap = sum(p.max_num_slots for p in pools)
@@ -1039,7 +1041,7 @@ class Engine:
                 )
             # GGUF layers keep their own ggml types, so the cache reads each layer's layout off its banks
             layout = None if method.kind is QuantKind.GGUF else method.layout()
-            max_slots = method.slot_limit()
+            max_slots = self._moe_slot_limit
         cache = OffloadMoeCache(
             # Models with leading dense layers (GLM-4) only have experts on the MoE
             # layers; num_moe_layers == num_layers when first_k_dense_replace == 0.
@@ -1147,7 +1149,9 @@ class Engine:
             config.moe_cache_scope, bank_layouts(meta_sources, layer_tags), self._moe_layer_slot_bytes
         )
         self._moe_expert_counts = expert_counts if len(self._moe_pool_groups) > 1 else None
-        self._moe_slot_limit = _slot_limit(layer_methods) if is_mixed_fmt else method.slot_limit()
+        self._moe_slot_limit = _pool_slot_limits(
+            self._moe_pool_groups, layer_methods if is_mixed_fmt else offload_layer_methods(self.model), method
+        )
         pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
         size_cap = sum(p.max_num_slots for p in pools)
         per_slot = expert_bytes_per_slot(meta_sources)
@@ -2273,6 +2277,21 @@ def _slot_limit(layer_methods) -> int | None:
     """The tightest slot cap of the layers' expert kernels (a pool never mixes kernels, but the limit is checked per pool against the largest)."""
     limits = [limit for limit in (m.slot_limit() for m in layer_methods) if limit is not None]
     return min(limits) if limits else None
+
+
+def _pool_slot_limits(groups: list[list[int]], all_methods: list | None, fallback_method) -> list[int | None] | int | None:
+    """Per-pool slot cap from each pool's bound layer methods (scalar when 1 pool or uniform fallback)."""
+    if all_methods is not None:
+        per_pool: list[int | None] = []
+        for layers in groups:
+            lims = [lim for lim in (all_methods[l].slot_limit() for l in layers) if lim is not None]
+            per_pool.append(min(lims) if lims else None)
+        if all(lim is None for lim in per_pool):
+            return None
+        if len(per_pool) == 1:
+            return per_pool[0]
+        return per_pool
+    return fallback_method.slot_limit() if fallback_method is not None else None
 
 
 def _check_layer_formats(banks, layer_methods) -> None:
