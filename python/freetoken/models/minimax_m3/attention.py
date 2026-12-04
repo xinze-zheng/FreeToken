@@ -21,10 +21,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from freetoken.core import get_global_ctx
-from freetoken.distributed import get_tp_info
-from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearReplicated
+from freetoken.distributed import HeadShard, ParallelGroup, get_parallel
+from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerged, LinearQKVMerged, LinearRowParallel
 from freetoken.layers.rotary import get_rope
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import div_even, nvtx_annotate
 
 if TYPE_CHECKING:
     import torch
@@ -32,24 +32,62 @@ if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
 
 
+class _IndexQKLinear(LinearColParallelMerged):
+    """Fused [index_q | index_k] projection: index_q splits/replicates by head with KV heads; shared index_k stays whole."""
+
+    def __init__(
+        self,
+        input_size: int,
+        num_index_heads: int,
+        index_dim: int,
+        *,
+        quant_config=None,
+        prefix: str = "",
+        group: ParallelGroup | None = None,
+    ):
+        from freetoken.layers.linear import _LinearTPImpl, _register_linear_shards
+
+        group = group or get_parallel().tp
+        local_heads = div_even(num_index_heads, group.size, allow_replicate=True)
+        full_q, local_q = num_index_heads * index_dim, local_heads * index_dim
+        self._group = group
+        _LinearTPImpl.__init__(
+            self,
+            input_size,
+            full_q + index_dim,
+            input_size,
+            local_q + index_dim,
+            has_bias=False,
+            output_sizes=[local_q, index_dim],
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+        if group.size > 1:
+            _register_linear_shards(
+                self,
+                axis=0,
+                group=group,
+                segments=((full_q, HeadShard(0, num_index_heads)), (index_dim, False)),
+            )
+
+
 class MiniMaxM3Attention(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         args = config.m3_args
-        assert get_tp_info().size == 1, "MiniMax-M3 currently supports TP=1 only"
+        tp = get_parallel().tp
         self.layer_id = layer_id
-        self.num_qo_heads = args.num_heads
-        self.num_kv_heads = args.num_kv_heads
+        self.num_qo_heads = div_even(args.num_heads, tp.size)
+        self.num_kv_heads = div_even(args.num_kv_heads, tp.size, allow_replicate=True)
         self.head_dim = args.head_dim
         self.qo_attn_dim = self.num_qo_heads * self.head_dim
         self.kv_attn_dim = self.num_kv_heads * self.head_dim
 
-        self.qkv_proj = LinearReplicated(
-            args.hidden_size, self.qo_attn_dim + 2 * self.kv_attn_dim, has_bias=False,
-            output_sizes=[self.qo_attn_dim, self.kv_attn_dim, self.kv_attn_dim],
+        self.qkv_proj = LinearQKVMerged(
+            args.hidden_size, self.head_dim, args.num_heads, args.num_kv_heads, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.qkv_proj",
         )
-        self.o_proj = LinearReplicated(
-            self.qo_attn_dim, args.hidden_size, has_bias=False,
+        self.o_proj = LinearRowParallel(
+            args.num_heads * self.head_dim, args.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
 
@@ -68,12 +106,13 @@ class MiniMaxM3Attention(BaseOP):
 
         self.is_sparse = args.is_sparse_layer(layer_id)
         if self.is_sparse:
-            self.num_index_heads = args.num_index_heads
+            # an index head per KV head: a rank scores those of its KV heads
+            self.num_index_heads = div_even(args.num_index_heads, tp.size, allow_replicate=True)
             self.index_dim = args.index_dim
             self.index_q_dim = self.num_index_heads * self.index_dim
             # Merged [index_q | index_k] projection (one shared index KEY head).
-            self.index_qk_proj = LinearReplicated(
-                args.hidden_size, self.index_q_dim + self.index_dim, has_bias=False,
+            self.index_qk_proj = _IndexQKLinear(
+                args.hidden_size, args.num_index_heads, self.index_dim,
                 quant_config=config.quant, prefix=f"{prefix}.index_qk_proj",
             )
             self.index_q_norm = GemmaPlusOneRMSNorm(self.index_dim, eps=args.norm_eps)

@@ -7,12 +7,12 @@ memory at layers 1 and 14 streamed from disk, one shared + 384 routed MXFP4 expe
 from the offload cache. Images use the DeepSeek ViT; DSpark speculative decoding is not served.
 """
 
-from .config import parse_config
+from .config import parse_config, validate_parallel
 from .gguf import iter_gguf_weights, parse_gguf_config, to_gguf
 from .model import DeepseekV41ForCausalLM
 from .weight import ftw_check_source, ftw_side_files, iter_expert_pieces, iter_weights, iter_vision_weights
 
 __all__ = [
-    "DeepseekV41ForCausalLM", "parse_config", "iter_weights", "iter_vision_weights", "iter_expert_pieces", "ftw_side_files",
+    "DeepseekV41ForCausalLM", "parse_config", "validate_parallel", "iter_weights", "iter_vision_weights", "iter_expert_pieces", "ftw_side_files",
     "ftw_check_source", "iter_gguf_weights", "parse_gguf_config", "to_gguf",
 ]

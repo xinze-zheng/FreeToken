@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.models.config import (
     FullAttentionGroupConfig,
@@ -10,6 +10,9 @@ from freetoken.models.config import (
     SWAAttentionGroupConfig,
     detect_compressed_tensors_nvfp4,
 )
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 # the tokenizer's <|image_start|> / <|image_end|>; the config only names the <|patch|> id
 IMAGE_START_ID = 200080
@@ -201,4 +204,35 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["IMAGE_END_ID", "IMAGE_START_ID", "VisionConfig", "parse_config", "parse_vision_config"]
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate Muse-Glimmer's geometry and quant block alignment under ``tp`` before GPU allocation."""
+    n = tp.size
+    if n == 1:
+        return
+    from freetoken.distributed.plan import check_splits, quant_block_splits
+
+    c = model_config
+    nq, inter = c.num_qo_heads, c.intermediate_size
+    groups = [c.attention_group_for_layer(layer) for layer in range(c.num_layers)]
+    splits = {
+        f"{nq} query heads": nq % n == 0,
+        **{f"{g.num_kv_heads} KV heads": g.num_kv_heads % n == 0 or n % g.num_kv_heads == 0 for g in groups},
+        f"the {inter}-wide MLP": inter % n == 0,
+        f"a {c.vocab_size}-token vocab": c.vocab_size % n == 0,
+    }
+    quantized: dict[tuple[str, int, tuple[int, ...]], list[int]] = {}
+    for layer, g in enumerate(groups):
+        q, kv_rows = nq * g.head_dim // n, max(g.num_kv_heads // n, 1) * g.head_dim
+        for key in (
+            ("self_attn.qkv_proj", 0, (q, kv_rows)),
+            ("self_attn.gate_proj", 0, (q,)),
+            ("self_attn.o_proj", 1, (q,)),
+            ("mlp.gate_up_proj", 0, (inter // n,)),
+            ("mlp.down_proj", 1, (inter // n,)),
+        ):
+            quantized.setdefault(key, []).append(layer)
+    quant = quant_block_splits(c, [(leaf, axis, layers, widths) for (leaf, axis, widths), layers in quantized.items()])
+    check_splits("Muse-Glimmer", n, {**splits, **quant})
+
+
+__all__ = ["IMAGE_END_ID", "IMAGE_START_ID", "VisionConfig", "parse_config", "parse_vision_config", "validate_parallel"]

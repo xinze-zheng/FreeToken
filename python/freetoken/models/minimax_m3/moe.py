@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 import torch.nn.functional as F
+from freetoken.distributed import get_parallel
 from freetoken.kernel.triton.moe_router import fused_topk_sigmoid
 from freetoken.layers import BaseOP, LinearReplicated, make_moe_layer
 
@@ -85,9 +86,9 @@ class MiniMaxM3SparseMoeBlock(BaseOP):
         hidden_states = hidden_states.view(-1, hidden_dim)
         topk_weights, topk_ids = self._route(hidden_states)
         # Routed kernels may overwrite hidden_states; shared experts need the original input.
-        shared = self.shared_experts.forward(hidden_states)
-        out = self.experts.routed_forward(hidden_states, topk_weights, topk_ids)
-        out = out + shared
+        shared = self.shared_experts.forward(hidden_states, reduce=False)
+        out = self.experts.routed_forward(hidden_states, topk_weights, topk_ids, reduce=False)
+        out = get_parallel().tp.all_reduce(out + shared)
         return out.view(num_tokens, hidden_dim)
 
 

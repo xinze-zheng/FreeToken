@@ -15,7 +15,7 @@ Every resident projection is built from the QuantConfig, so the served precision
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.models.config import (
     FullAttentionGroupConfig,
@@ -23,6 +23,9 @@ from freetoken.models.config import (
     RotaryConfig,
     detect_expert_quant,
 )
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 from .args import load_args
 
@@ -117,4 +120,36 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["parse_config"]
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate GLM-5.2's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    n = tp.size
+    if n == 1:
+        return
+    from freetoken.distributed.plan import check_splits, quant_block_splits, validate_split_expert_checkpoint
+
+    c, a = model_config, model_config.glm_dsa_args
+    shared = c.moe_intermediate_size * max(1, c.n_shared_experts)
+    k, layers = c.first_k_dense_replace, range(c.num_layers)
+    splits = {
+        f"{a.num_heads} MLA heads": a.num_heads % n == 0,
+        f"a {c.vocab_size}-token vocab": c.vocab_size % n == 0,
+    }
+    quantized = [
+        ("self_attn.q_b_proj", 0, layers, (a.num_heads * a.qk_head_dim // n,)),
+        ("self_attn.kv_b_proj", 0, layers, (a.num_heads * (a.qk_nope_head_dim + a.v_head_dim) // n,)),
+        ("self_attn.o_proj", 1, layers, (a.num_heads * a.v_head_dim // n,)),
+    ]
+    for what, width, mlp, where in (("dense MLPs", c.intermediate_size, "mlp", layers[:k]), ("shared expert", shared, "mlp.shared_experts", layers[k:])):
+        if where:
+            splits[f"the {width}-wide {what}"] = width % n == 0
+            quantized += [
+                (f"{mlp}.gate_proj", 0, where, (width // n,)),
+                (f"{mlp}.up_proj", 0, where, (width // n,)),
+                (f"{mlp}.down_proj", 1, where, (width // n,)),
+            ]
+    check_splits("GLM-5.2", n, {**splits, **quant_block_splits(c, quantized)})
+    if model_path is not None:
+        validate_split_expert_checkpoint(model_path)
+
+
+__all__ = ["parse_config", "validate_parallel"]

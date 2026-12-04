@@ -98,4 +98,13 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["VisionConfig", "parse_config", "parse_vision_config"]
+def validate_parallel(tp, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate Qwen3-VL's text tower under ``tp``; the vision tower stays whole on every rank."""
+    if model_config.is_moe:
+        from freetoken.models.qwen3_moe.config import validate_parallel as _validate
+    else:
+        from freetoken.models.qwen3.config import validate_parallel as _validate
+    _validate(tp, model_config, model_path)
+
+
+__all__ = ["VisionConfig", "parse_config", "parse_vision_config", "validate_parallel"]

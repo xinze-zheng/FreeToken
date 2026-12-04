@@ -11,7 +11,6 @@ from freetoken.models.loader import (
     iter_merged_tensors,
     iter_stacked_experts,
     iter_weight_files,
-    shard_tensor,
 )
 from freetoken.utils import cached_load_hf_config
 from tqdm import tqdm
@@ -38,7 +37,7 @@ def iter_weights(
     config = parse_config(cached_load_hf_config(model_path))
     tp_info = get_tp_info()
 
-    def sharded_tensors() -> Iterator[tuple[str, torch.Tensor]]:
+    def tensors() -> Iterator[tuple[str, torch.Tensor]]:
         for file in tqdm(
             iter_weight_files(model_path),
             desc="Loading weights",
@@ -53,19 +52,10 @@ def iter_weights(
                     if not is_expert and not include_non_moe:
                         continue
 
-                    raw = f.get_tensor(raw_name)
-                    tensor = shard_tensor(
-                        name,
-                        raw,
-                        rank=tp_info.rank,
-                        world_size=tp_info.size,
-                        num_kv_heads=config.num_kv_heads,
-                    )
-                    del raw
-                    yield name, tensor
+                    yield name, f.get_tensor(raw_name)
 
     merged = iter_merged_tensors(
-        sharded_tensors(),
+        tensors(),
         _MERGE_RULES,
         model_name="qwen3_moe",
     )
@@ -94,7 +84,6 @@ def iter_weights_parallel(
     from freetoken.models.weight import iter_expert_tensors_parallel
 
     config = parse_config(cached_load_hf_config(model_path))
-    tp_info = get_tp_info()
 
     def _is_expert(raw_name: str) -> bool:
         return _EXPERT_PATTERN.match(raw_name.removeprefix("language_model.")) is not None
@@ -103,12 +92,7 @@ def iter_weights_parallel(
         for raw_name, raw in iter_expert_tensors_parallel(
             model_path, _is_expert, workers=workers, chunk=chunk
         ):
-            name = raw_name.removeprefix("language_model.")
-            tensor = shard_tensor(
-                name, raw, rank=tp_info.rank, world_size=tp_info.size,
-                num_kv_heads=config.num_kv_heads,
-            )
-            yield name, tensor
+            yield raw_name.removeprefix("language_model."), raw
 
     merged = iter_merged_tensors(raw_experts(), _MERGE_RULES, model_name="qwen3_moe")
     yield from iter_stacked_experts(

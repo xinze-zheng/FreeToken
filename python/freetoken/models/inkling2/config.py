@@ -16,7 +16,10 @@ and per-token sink logits. Semantics follow the Hugging Face reference
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 import torch
 from freetoken.models.config import (
@@ -299,7 +302,12 @@ def conv_state_spec(args: Inkling2Args) -> WindowStateSpec:
     )
 
 
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    if tp.size > 1:
+        raise ValueError("Inkling 2 serves --tp 1 only: its routed experts mix NVFP4 and MXFP8 across layers")
+
+
 __all__ = [
     "CONV_STATE", "IMAGE_TOKEN_ID", "Inkling2Args", "VisionConfig", "conv_state_spec", "conv_state_widths",
-    "parse_args", "parse_config", "parse_vision_config",
+    "parse_args", "parse_config", "parse_vision_config", "validate_parallel",
 ]

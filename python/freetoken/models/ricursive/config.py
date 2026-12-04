@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.models.config import (
     FullAttentionGroupConfig,
@@ -9,6 +9,9 @@ from freetoken.models.config import (
     RotaryConfig,
     SWAAttentionGroupConfig,
 )
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 # The model card serves up to 1M tokens; the config's 2M rows would pin 1 GiB of VRAM in the fp32 cos/sin table.
 _MAX_POSITION = 1 << 20
@@ -46,3 +49,29 @@ def parse_config(hf: Any) -> ModelConfig:
             ),
         ),
     )
+
+
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate Ripple's geometry and quant block alignment under ``tp`` before GPU allocation."""
+    n = tp.size
+    if n == 1:
+        return
+    from freetoken.distributed.plan import check_splits, quant_block_splits
+
+    c = model_config
+    nq, nkv, hd, inter = c.num_qo_heads, c.num_kv_heads, c.head_dim, c.intermediate_size
+    splits = {
+        f"{nq} query heads": nq % n == 0,
+        f"{nkv} KV heads": nkv % n == 0 or n % nkv == 0,
+        f"the {inter}-wide MLP": inter % n == 0,
+        f"a {c.vocab_size}-token vocab": c.vocab_size % n == 0,
+    }
+    q, kv_rows, layers = nq * hd // n, max(nkv // n, 1) * hd, range(c.num_layers)
+    check_splits("Ripple", n, {**splits, **quant_block_splits(c, [
+        ("self_attn.qk_proj", 0, layers, (q, kv_rows)),
+        ("self_attn.v_proj", 0, layers, (kv_rows,)),
+        ("self_attn.g_proj", 0, layers, (q,)),
+        ("self_attn.o_proj", 1, layers, (q,)),
+        ("mlp.gate_up_proj", 0, layers, (inter // n,)),
+        ("mlp.down_proj", 1, layers, (inter // n,)),
+    ])})

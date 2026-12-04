@@ -23,6 +23,7 @@ from .weight import (
 # Official FP8 checkpoints share qwen3_5_moe's block-fp8 expert layout (same
 # model.language_model.layers.* keys), so reuse its expert reader.
 from freetoken.models.qwen3_5_moe.weight import iter_expert_pieces
+from freetoken.models.qwen3_5_moe.config import validate_parallel
 
 __all__ = [
     "ftw_side_files",
@@ -33,6 +34,7 @@ __all__ = [
     "iter_weights",
     "load_ple_table",
     "parse_config",
+    "validate_parallel",
     "iter_expert_pieces",
     "gguf_mm_config",
     "iter_gguf_weights",

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.models.config import (
     FullAttentionGroupConfig,
@@ -10,6 +10,9 @@ from freetoken.models.config import (
     SWAAttentionGroupConfig,
     detect_expert_quant,
 )
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 
 @dataclass(frozen=True)
@@ -274,4 +277,43 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["Gemma4EArgs", "UnifiedVisionConfig", "VisionConfig", "gemma4_e_args", "parse_config"]
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate Gemma 4's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    n = tp.size
+    if n == 1:
+        return
+    from freetoken.distributed.plan import check_splits, quant_block_splits, validate_split_expert_checkpoint
+
+    c, e = model_config, model_config.gemma4_e_args
+    nq = c.num_qo_heads
+    groups = [c.attention_group_for_layer(layer) for layer in range(c.num_layers)]
+    inters = [
+        e.kv_shared_intermediate_size if e is not None and e.is_kv_shared(layer) else c.intermediate_size
+        for layer in range(c.num_layers)
+    ]
+    splits = {
+        f"{nq} query heads": nq % n == 0,
+        **{f"{g.num_kv_heads} KV heads": g.num_kv_heads % n == 0 or n % g.num_kv_heads == 0 for g in groups},
+        **{f"the {w}-wide MLP": w % n == 0 for w in inters},
+        f"a {c.vocab_size}-token vocab": c.vocab_size % n == 0,
+    }
+    if e is not None and e.per_layer_hidden_size:
+        splits[f"a {e.per_layer_vocab_size}-token per-layer-input vocab"] = e.per_layer_vocab_size % n == 0
+    quantized: dict[tuple[str, int, tuple[int, ...]], list[int]] = {}
+    for layer, (g, inter) in enumerate(zip(groups, inters)):
+        q, kv_rows = nq * g.head_dim // n, max(g.num_kv_heads // n, 1) * g.head_dim
+        kv_shared = e is not None and e.is_kv_shared(layer)
+        for key in (
+            ("self_attn.q_proj", 0, (q,)) if kv_shared else ("self_attn.qkv_proj", 0, (q, kv_rows)),
+            ("self_attn.o_proj", 1, (q,)),
+            ("feed_forward.shared_mlp.gate_up_proj", 0, (inter // n,)),
+            ("feed_forward.shared_mlp.down_proj", 1, (inter // n,)),
+        ):
+            quantized.setdefault(key, []).append(layer)
+    quant = quant_block_splits(c, [(leaf, axis, layers, widths) for (leaf, axis, widths), layers in quantized.items()])
+    check_splits("Gemma 4", n, {**splits, **quant})
+    if model_path is not None and c.is_moe:
+        validate_split_expert_checkpoint(model_path)
+
+
+__all__ = ["Gemma4EArgs", "UnifiedVisionConfig", "VisionConfig", "gemma4_e_args", "parse_config", "validate_parallel"]

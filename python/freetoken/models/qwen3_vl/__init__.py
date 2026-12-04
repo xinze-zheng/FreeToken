@@ -1,4 +1,4 @@
-from .config import VisionConfig, parse_config, parse_vision_config
+from .config import VisionConfig, parse_config, parse_vision_config, validate_parallel
 from .gguf import gguf_mm_config, iter_gguf_weights, parse_gguf_config, to_gguf
 from .model import (
     Qwen3VLForConditionalGeneration,
@@ -22,6 +22,7 @@ __all__ = [
     "parse_config",
     "parse_gguf_config",
     "parse_vision_config",
+    "validate_parallel",
     "rename_vl_prefix",
     "to_gguf",
 ]

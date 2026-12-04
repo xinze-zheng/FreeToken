@@ -11,10 +11,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Tuple
 
 import torch
+from freetoken.distributed import get_parallel
 from freetoken.kernel.triton.dsv4.bf16_linear import bf16_linear_fp32
 from freetoken.kernel.triton.dsv4.router import router_select
 from freetoken.kernel.triton.dsv4.swiglu import fused_swiglu
-from freetoken.layers import BaseOP, LinearReplicated, make_moe_layer
+from freetoken.layers import BaseOP, LinearColParallel, LinearRowParallel, make_moe_layer
 
 from .args import DeepseekV41Args
 
@@ -49,14 +50,14 @@ class SharedExpert(BaseOP):
     """The dense clamped-SwiGLU expert every token passes through (fp8 block-32 linears)."""
 
     def __init__(self, args: DeepseekV41Args, *, quant_config=None, prefix: str = ""):
-        self.w1 = LinearReplicated(args.dim, args.moe_inter_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w1")
-        self.w2 = LinearReplicated(args.moe_inter_dim, args.dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w2")
-        self.w3 = LinearReplicated(args.dim, args.moe_inter_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w3")
+        self.w1 = LinearColParallel(args.dim, args.moe_inter_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w1")
+        self.w2 = LinearRowParallel(args.moe_inter_dim, args.dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w2")
+        self.w3 = LinearColParallel(args.dim, args.moe_inter_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w3")
         self.limit = args.swiglu_limit
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
         h = fused_swiglu(self.w1.forward(x), self.w3.forward(x), self.limit, x.dtype)
-        return self.w2.forward(h)
+        return self.w2.forward(h, reduce=reduce)
 
 
 class MoE(BaseOP):
@@ -82,9 +83,9 @@ class MoE(BaseOP):
         weights, indices = self.gate.forward(x, image_mask=image_mask)
         # the shared expert runs before the routed experts (same stream, so it does not overlap the
         # hybrid decode's CPU work, whose submit follows it -- reordering that is follow-up work)
-        shared = self.shared_experts.forward(x)
-        routed = self.experts.routed_forward(x, weights, indices)
-        return (routed + shared).view(shape)
+        shared = self.shared_experts.forward(x, reduce=False)
+        routed = self.experts.routed_forward(x, weights, indices, reduce=False)
+        return get_parallel().tp.all_reduce(routed + shared).view(shape)
 
 
 __all__ = ["MoE", "Router", "SharedExpert"]

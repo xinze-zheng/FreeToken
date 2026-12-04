@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.models.config import (
     FullAttentionGroupConfig,
@@ -10,6 +10,9 @@ from freetoken.models.config import (
     SWAAttentionGroupConfig,
     detect_expert_quant,
 )
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 
 def parse_config(hf: Any) -> ModelConfig:
@@ -64,3 +67,30 @@ def parse_config(hf: Any) -> ModelConfig:
             ),
         ),
     )
+
+
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate Flint's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    n = tp.size
+    if n == 1:
+        return
+    from freetoken.distributed.plan import check_splits, quant_block_splits, validate_split_expert_checkpoint
+
+    c = model_config
+    nq, nkv, hd = c.num_qo_heads, c.num_kv_heads, c.head_dim
+    dense, shared = c.intermediate_size, c.shared_expert_intermediate_size
+    k, layers = c.first_k_dense_replace, range(c.num_layers)
+    q, kv = nq * hd // n, max(1, nkv // n) * hd
+    splits = {
+        f"{nq} query heads": nq % n == 0,
+        f"{nkv} KV heads": nkv % n == 0 or n % nkv == 0,
+        f"a {c.vocab_size}-token vocab": c.vocab_size % n == 0,
+    }
+    quantized = [("self_attn.qkv_proj", 0, layers, (q, kv)), ("self_attn.o_proj", 1, layers, (q,))]
+    for what, width, mlp, where in (("dense MLPs", dense, "mlp", layers[:k]), ("shared expert", shared, "mlp.shared_expert", layers[k:])):
+        if where:
+            splits[f"the {width}-wide {what}"] = width % n == 0
+            quantized += [(f"{mlp}.gate_up_proj", 0, where, (width // n,)), (f"{mlp}.down_proj", 1, where, (width // n,))]
+    check_splits("Flint", n, {**splits, **quant_block_splits(c, quantized)})
+    if model_path is not None:
+        validate_split_expert_checkpoint(model_path)

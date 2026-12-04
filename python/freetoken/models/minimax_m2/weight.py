@@ -11,15 +11,11 @@ from freetoken.models.loader import (
     drop_page_cache,
     iter_merged_tensors,
     iter_weight_files,
-    shard_tensor,
 )
 from freetoken.models.nvfp4_banks import (
     Nvfp4ExpertSourceSpec,
 )
-from freetoken.utils import cached_load_hf_config
 from tqdm import tqdm
-
-from .config import parse_config
 
 _EXPERT_RE = re.compile(r"\.block_sparse_moe\.experts\.\d+\.")
 _EXPERT_KEY_RE = re.compile(
@@ -53,7 +49,6 @@ def iter_weights(
         "MiniMax-M2 stores experts as NVFP4 and only supports the offload MoE backend; "
         "experts are loaded into the offload cache, not the dense model."
     )
-    config = parse_config(cached_load_hf_config(model_path))
     tp_info = get_tp_info()
 
     def raw() -> Iterator[tuple[str, torch.Tensor]]:
@@ -75,13 +70,7 @@ def iter_weights(
                         continue
                     if not include_non_moe:
                         continue
-                    tensor = shard_tensor(
-                        name,
-                        f.get_tensor(name),
-                        rank=tp_info.rank,
-                        world_size=tp_info.size,
-                        num_kv_heads=config.num_kv_heads,
-                    )
+                    tensor = f.get_tensor(name)
                     if name.endswith(".e_score_correction_bias"):
                         tensor = tensor.float()
                     yield name, tensor

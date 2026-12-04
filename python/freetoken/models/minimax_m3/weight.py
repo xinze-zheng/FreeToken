@@ -88,6 +88,12 @@ class _ShardReader:
             drop_page_cache(os.path.join(self._folder, shard))
         self._handles.clear()
 
+_FUSIONS = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "index_qk_proj": ("index_q_proj", "index_k_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+}
+
 
 def _read_proj(reader: _ShardReader, key: str) -> tuple[torch.Tensor, torch.Tensor | None]:
     """One dense projection as ``(weight, scale_codes | None)``. MXFP8 tensors carry a
@@ -196,7 +202,7 @@ def iter_weights(
             yield from _emit_fused(
                 reader,
                 f"{a_dst}.qkv_proj",
-                [f"{a_src}.q_proj", f"{a_src}.k_proj", f"{a_src}.v_proj"],
+                [f"{a_src}.{part}" for part in _FUSIONS["qkv_proj"]],
                 attn_mx,
             )
             yield from _emit_fused(reader, f"{a_dst}.o_proj", [f"{a_src}.o_proj"], attn_mx)
@@ -209,7 +215,7 @@ def iter_weights(
                 yield from _emit_fused(
                     reader,
                     f"{a_dst}.index_qk_proj",
-                    [f"{a_src}.index_q_proj", f"{a_src}.index_k_proj"],
+                    [f"{a_src}.{part}" for part in _FUSIONS["index_qk_proj"]],
                     attn_mx,
                 )
                 for norm in ("index_q_norm", "index_k_norm"):
@@ -234,7 +240,7 @@ def iter_weights(
                 yield from _emit_fused(
                     reader,
                     f"{s_dst}.gate_up_proj",
-                    [f"{s_src}.gate_proj", f"{s_src}.up_proj"],
+                    [f"{s_src}.{part}" for part in _FUSIONS["gate_up_proj"]],
                     mlp_mx,
                 )
                 yield from _emit_fused(
@@ -244,7 +250,7 @@ def iter_weights(
                 yield from _emit_fused(
                     reader,
                     f"{dst}.mlp.gate_up_proj",
-                    [f"{src}.mlp.gate_proj", f"{src}.mlp.up_proj"],
+                    [f"{src}.mlp.{part}" for part in _FUSIONS["gate_up_proj"]],
                     mlp_mx,
                 )
                 yield from _emit_fused(

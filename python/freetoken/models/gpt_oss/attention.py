@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 from freetoken.attention import AttentionSpec
 from freetoken.core import get_global_ctx
-from freetoken.distributed import get_tp_info
+from freetoken.distributed import AxisShard, get_parallel
 from freetoken.layers import BaseOP, LinearOProj, LinearQKVMerged
 from freetoken.layers.rotary import get_rope
 from freetoken.models.config import FullAttentionGroupConfig, SWAAttentionGroupConfig
@@ -25,7 +25,8 @@ class GptOssAttention(BaseOP):
         if not isinstance(group, (FullAttentionGroupConfig, SWAAttentionGroupConfig)):
             raise ValueError(f"GPT-OSS attention does not support {group.kind!r} layers")
 
-        tp_size = get_tp_info().size
+        tp = get_parallel().tp
+        tp_size = tp.size
         self.num_qo_heads = div_even(config.num_qo_heads, tp_size)
         self.num_kv_heads = div_even(config.num_kv_heads, tp_size, allow_replicate=True)
         self.head_dim = group.head_dim
@@ -46,6 +47,8 @@ class GptOssAttention(BaseOP):
             prefix=f"{prefix}.qkv_proj",
         )
         self.sinks = torch.empty(self.num_qo_heads)
+        if tp_size > 1:
+            self.register_shard("sinks", AxisShard(0), group=tp)
         self.o_proj = LinearOProj(
             input_size=config.num_qo_heads * self.head_dim,
             output_size=config.hidden_size,
