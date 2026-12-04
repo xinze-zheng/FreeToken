@@ -49,6 +49,18 @@ class Interval:
         width = total // parts
         return tuple(cls(r * width, (r + 1) * width) for r in range(parts))
 
+    @classmethod
+    def balanced(cls, total: int, parts: int, *, align: int = 1) -> tuple[Interval, ...]:
+        """``parts`` contiguous intervals covering ``[0, total)`` with ``align``-aligned edges, as equal as that allows:
+        ``split`` when it can, else the first ones are one ``align`` step wider."""
+        if parts < 1 or align < 1 or total < 1 or total % align or total // align < parts:
+            raise ValueError(f"cannot split {total} into {parts} intervals aligned to {align}")
+        units, extra = divmod(total // align, parts)
+        edges = [0]
+        for r in range(parts):
+            edges.append(edges[-1] + (units + (r < extra)) * align)
+        return tuple(cls(lo, hi) for lo, hi in zip(edges, edges[1:]))
+
 
 @dataclass(frozen=True)
 class IntermediateAxis:

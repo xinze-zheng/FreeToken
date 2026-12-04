@@ -36,16 +36,16 @@ _ST_DTYPE = {
 _ODIRECT_BLK = 4096
 
 
-def _read_shard_odirect_parallel(path: str, workers: int, chunk: int) -> mmap.mmap:
+def _read_shard_odirect_parallel(path: str, workers: int, chunk: int, direct: bool = True) -> mmap.mmap:
     """Read a whole shard into a page-aligned mmap via CHUNKED multi-threaded O_DIRECT.
     Multi-threading one fd scales even for single-shard checkpoints (measured ~7x at 8
     threads): the kernel issues the parallel preads at high queue depth. DMA bypasses the
-    page cache, so there's nothing to drop afterwards."""
+    page cache, so there's nothing to drop afterwards. ``direct=False`` reads through the page cache."""
     size = os.path.getsize(path)
     asize = ((size + _ODIRECT_BLK - 1) // _ODIRECT_BLK) * _ODIRECT_BLK
     buf = mmap.mmap(-1, asize)
     mv = memoryview(buf)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    fd = os.open(path, os.O_RDONLY | (os.O_DIRECT if direct else 0))
     offs = list(range(0, size, chunk))
 
     def rd(o):
@@ -112,8 +112,9 @@ def iter_expert_tensors_parallel(
     instead of idling between shards (the gap that made the naive sequential version slow).
     Peak host memory is ~(prefetch+1) reads + the banks the caller fills. Order is
     shard-then-header order (NOT global), so the consumer must place by ``name``.
+    Under ``loader.shared_checkpoint_reads`` it reads through the page cache and drops nothing.
     """
-    from freetoken.models.loader import safetensors_weight_map
+    from freetoken.models.loader import checkpoint_reads_shared, safetensors_weight_map
     from freetoken.moe.host_banks import read_range_into
     from freetoken.utils.hf import download_hf_weight
 
@@ -124,6 +125,8 @@ def iter_expert_tensors_parallel(
         if is_expert(name):
             shards.setdefault(shard, []).append(name)
     plans = {shard: _shard_runs(os.path.join(model_path, shard), names) for shard, names in sorted(shards.items())}
+    direct = not checkpoint_reads_shared()
+    drop_cache = drop_cache and direct
 
     q: queue.Queue = queue.Queue(maxsize=max(1, prefetch))
     _DONE = object()
@@ -142,10 +145,11 @@ def iter_expert_tensors_parallel(
                                 os.close(fd)
                             except OSError:
                                 pass
-                        buf = _read_shard_odirect_parallel(path, workers, chunk)  # overlaps placement
+                        buf = _read_shard_odirect_parallel(path, workers, chunk, direct)  # overlaps placement
                     else:
                         buf = mmap.mmap(-1, -(-(end - start) // _ODIRECT_BLK) * _ODIRECT_BLK)
-                        read_range_into(buf, path, file_offset=start, nbytes=end - start, workers=workers, chunk=chunk, drop_cache=drop_cache)
+                        read_range_into(buf, path, file_offset=start, nbytes=end - start, workers=workers, chunk=chunk,
+                                        drop_cache=drop_cache, direct=direct)
                     q.put((buf, start, hdr, base, names, end - start))
         except BaseException as e:  # surface reader errors to the consumer
             err.append(e)

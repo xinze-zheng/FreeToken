@@ -107,7 +107,8 @@ def plan_expert_placement(
     threads: int = 0,
     reserve: int = 1,
 ) -> ExpertPlacement:
-    """Place ``len(rank_nodes)`` equal GPU slices, their host banks and (with ``node_cores``) CPU pools.
+    """Place ``len(rank_nodes)`` GPU slices, equal where the alignment allows (``Interval.balanced``), their host banks
+    and (with ``node_cores``) CPU pools.
 
     ``rank_nodes[r]`` is rank r's GPU NUMA node, None when unknown. ``node_cores`` maps each node to
     its usable physical cores; ``reserve`` of them stay free per rank on the node for its framework
@@ -124,7 +125,7 @@ def plan_expert_placement(
     nodes = list(dict.fromkeys(rank_nodes))
     members = {node: [r for r in range(world) if rank_nodes[r] == node] for node in nodes}
     order = [r for node in nodes for r in members[node]]
-    slices = Interval.split(intermediate, world, align=alignment)
+    slices = Interval.balanced(intermediate, world, align=alignment)
     gpu: list[Interval] = [Interval(0, 0)] * world
     for position, rank in enumerate(order):
         gpu[rank] = slices[position]

@@ -3,16 +3,71 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from freetoken.core import get_global_ctx
+from freetoken.distributed import AxisShard, ParallelGroup, SegmentedShard, ShardSpec, get_parallel
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
-from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearReplicated
+from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearRowParallel
 from freetoken.layers.quantization import QuantConfig
+from freetoken.utils import div_even
+
+
+# The checkpoint stores q|k|v fused in this order, in ``in_proj_qkv``'s rows and ``conv1d``'s channels.
+GDN_QKV = (("q", "key"), ("k", "key"), ("v", "value"))
+
+
+def gdn_qkv_rows(key_dim: int, value_dim: int) -> dict[str, int]:
+    """Rows of each q|k|v part, in ``GDN_QKV`` order: ``key_dim`` for a key part, ``value_dim`` for a value part."""
+    dims = {"key": key_dim, "value": value_dim}
+    return {name: dims[kind] for name, kind in GDN_QKV}
+
+
+class _GdnInProjLinear(LinearColParallelMerged):
+    """GDN fused input projection: keeps checkpoint ``output_sizes`` (for GGUF leaf count at TP=1) while sharding q|k|v
+    independently along axis 0 at TP > 1."""
+
+    def __init__(
+        self,
+        input_size: int,
+        output_sizes: list[int],
+        shard_segments: tuple[tuple[int, bool], ...],
+        *,
+        quant_config: QuantConfig | None = None,
+        prefix: str = "",
+        group: ParallelGroup | None = None,
+    ):
+        from freetoken.layers.linear import _LinearTPImpl, _register_linear_shards
+
+        group = group or get_parallel().tp
+        tp_output_sizes = [div_even(size, group.size) for size in output_sizes]
+        self._group = group
+        _LinearTPImpl.__init__(
+            self,
+            input_size,
+            sum(output_sizes),
+            input_size,
+            sum(tp_output_sizes),
+            has_bias=False,
+            output_sizes=tp_output_sizes,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+        if group.size > 1:
+            _register_linear_shards(self, axis=0, group=group, segments=shard_segments)
 
 
 class _DepthwiseConv1d(BaseOP):
     """Holds the depthwise conv weight ``[conv_dim, 1, K]`` (key ``conv1d.weight``)."""
 
-    def __init__(self, conv_dim: int, kernel: int):
+    def __init__(
+        self,
+        conv_dim: int,
+        kernel: int,
+        *,
+        group: ParallelGroup | None = None,
+        shard_spec: ShardSpec | None = None,
+    ):
         self.weight = torch.empty(conv_dim, 1, kernel)
+        if group is not None and group.size > 1 and shard_spec is not None:
+            self.register_shard("weight", shard_spec, group=group)
 
 
 class GatedDeltaNet(BaseOP):
@@ -32,6 +87,7 @@ class GatedDeltaNet(BaseOP):
         self, hidden_size, num_k_heads, num_v_heads, head_k_dim, head_v_dim,
         conv_kernel_size, rms_norm_eps, layer_id, output_gate: str = "silu",
         *, quant_config: QuantConfig | None = None, prefix: str = "", out_heads_tiled: bool = False,
+        group: ParallelGroup | None = None,
     ):
         self.layer_id = layer_id
         self._out_heads_tiled = out_heads_tiled
@@ -42,46 +98,75 @@ class GatedDeltaNet(BaseOP):
         assert head_k_dim == head_v_dim, (
             f"GatedDeltaNet requires head_k_dim == head_v_dim, got {head_k_dim} != {head_v_dim}"
         )
-        self.num_k_heads = num_k_heads
-        self.num_v_heads = num_v_heads
+        tp = group or get_parallel().tp
+        full_num_k, full_num_v = num_k_heads, num_v_heads
+        full_key_dim, full_value_dim = full_num_k * head_k_dim, full_num_v * head_v_dim
+        full_qkv = gdn_qkv_rows(full_key_dim, full_value_dim)
+        full_conv_dim = sum(full_qkv.values())
+        qkv_segments = tuple((rows, True) for rows in full_qkv.values())
+
+        self.num_k_heads = div_even(full_num_k, tp.size)
+        self.num_v_heads = div_even(full_num_v, tp.size)
         self.head_k_dim = head_k_dim
         self.head_v_dim = head_v_dim
-        self.key_dim = num_k_heads * head_k_dim
-        self.value_dim = num_v_heads * head_v_dim
-        self.conv_dim = 2 * self.key_dim + self.value_dim
+        self.key_dim = self.num_k_heads * head_k_dim
+        self.value_dim = self.num_v_heads * head_v_dim
+        # the conv runs over q|k|v as one stream (GDN_QKV)
+        self._qkv_split = gdn_qkv_rows(self.key_dim, self.value_dim)
+        self.conv_dim = sum(self._qkv_split.values())
         self.conv_kernel_size = conv_kernel_size
         # quantized checkpoints quantize qkv|z but not b|a, so the fusion splits into a qkvz GEMM and a ba GEMM with their own schemes (matches sglang / vLLM)
         self._split_in_proj = (
             quant_config is not None and quant_config.scheme_for(f"{prefix}.in_proj_qkvz") is not None
         )
 
-        self._in_proj_split = [self.conv_dim, self.value_dim, num_v_heads, num_v_heads]
+        self._in_proj_split = [self.conv_dim, self.value_dim, self.num_v_heads, self.num_v_heads]
         if self._split_in_proj:
-            self.in_proj_qkvz = LinearColParallelMerged(
-                hidden_size, [self.conv_dim, self.value_dim], has_bias=False,
-                quant_config=quant_config, prefix=f"{prefix}.in_proj_qkvz",
+            self.in_proj_qkvz = _GdnInProjLinear(
+                hidden_size,
+                [full_conv_dim, full_value_dim],
+                qkv_segments + ((full_value_dim, True),),
+                quant_config=quant_config,
+                prefix=f"{prefix}.in_proj_qkvz",
+                group=tp,
             )
             self.in_proj_ba = LinearColParallelMerged(
-                hidden_size, [num_v_heads, num_v_heads], has_bias=False,
-                quant_config=quant_config, prefix=f"{prefix}.in_proj_ba",
+                hidden_size,
+                [full_num_v, full_num_v],
+                has_bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.in_proj_ba",
+                group=tp,
             )
         else:
             # Fused input projection (one GEMM instead of four): qkv | z | b | a.
-            self.in_proj = LinearColParallelMerged(
-                hidden_size, self._in_proj_split, has_bias=False,
-                quant_config=quant_config, prefix=f"{prefix}.in_proj",
+            self.in_proj = _GdnInProjLinear(
+                hidden_size,
+                [full_conv_dim, full_value_dim, full_num_v, full_num_v],
+                qkv_segments + ((full_value_dim, True), (full_num_v, True), (full_num_v, True)),
+                quant_config=quant_config,
+                prefix=f"{prefix}.in_proj",
+                group=tp,
             )
-        self.conv1d = _DepthwiseConv1d(self.conv_dim, conv_kernel_size)
+        conv_shard = SegmentedShard(0, qkv_segments) if tp.size > 1 else None
+        self.conv1d = _DepthwiseConv1d(self.conv_dim, conv_kernel_size, group=tp, shard_spec=conv_shard)
         # Recurrence-gating params kept in fp32 (exp/softplus is precision-sensitive,
         # and the fla kernel reads them as fp32) -- matches HF/sglang, and avoids a
         # per-call .float() upcast before the decode kernel. The weight loader exempts
         # *.A_log / *.dt_bias from the model-dtype downcast.
-        self.dt_bias = torch.empty(num_v_heads, dtype=torch.float32)
-        self.A_log = torch.empty(num_v_heads, dtype=torch.float32)
+        self.dt_bias = torch.empty(self.num_v_heads, dtype=torch.float32)
+        self.A_log = torch.empty(self.num_v_heads, dtype=torch.float32)
+        if tp.size > 1:
+            self.register_shard("dt_bias", AxisShard(0), group=tp)
+            self.register_shard("A_log", AxisShard(0), group=tp)
         self.norm = GatedRMSNorm(head_v_dim, eps=rms_norm_eps, activation=output_gate)
-        self.out_proj = LinearReplicated(
-            self.value_dim, hidden_size, has_bias=False,
-            quant_config=quant_config, prefix=f"{prefix}.out_proj",
+        self.out_proj = LinearRowParallel(
+            full_value_dim,
+            hidden_size,
+            has_bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.out_proj",
+            group=tp,
         )
 
     def _gate_params(self, a: torch.Tensor, b: torch.Tensor):
@@ -91,6 +176,14 @@ class GatedDeltaNet(BaseOP):
 
     def _conv_weight(self) -> torch.Tensor:
         return self.conv1d.weight.squeeze(1)  # [conv_dim, kernel] for the fused kernel
+
+    def _qkv(self, mixed: torch.Tensor, total: int, dtype: torch.dtype):
+        """The conv output's q, k, v heads, split by ``GDN_QKV``."""
+        parts = dict(zip(self._qkv_split, torch.split(mixed, list(self._qkv_split.values()), dim=-1)))
+        q = parts["q"].reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
+        k = parts["k"].reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
+        v = parts["v"].reshape(1, total, self.num_v_heads, self.head_v_dim).to(dtype)
+        return q, k, v
 
     def _conv_prefill(self, conv_in, pool, cu_seqlens, cache_indices, has_initial_state) -> torch.Tensor:
         """Varlen causal conv (fused sgl_kernel) with silu; reads/updates each request's
@@ -173,10 +266,7 @@ class GatedDeltaNet(BaseOP):
                 mixed = self._conv_verify(conv_in, fla, pool)
             else:
                 mixed = self._conv_decode(conv_in, fla.cache_indices, pool)  # [B, conv_dim]
-            qf, kf, vf = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
-            q = qf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
-            k = kf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
-            v = vf.reshape(1, total, self.num_v_heads, self.head_v_dim).to(dtype)
+            q, k, v = self._qkv(mixed, total, dtype)
             core_out = fused_sigmoid_gating_delta_rule_update(
                 A_log=self.A_log, a=a, dt_bias=self.dt_bias,  # already fp32 (stored fp32)
                 softplus_beta=1.0, softplus_threshold=20.0,
@@ -192,10 +282,7 @@ class GatedDeltaNet(BaseOP):
             mixed = self._conv_prefill(
                 conv_in, pool, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state)
             # fla chunk handles GQA in-kernel: q/k stay at num_k_heads, v at num_v_heads.
-            qf, kf, vf = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
-            q = qf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
-            k = kf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
-            v = vf.reshape(1, total, self.num_v_heads, self.head_v_dim).to(dtype)
+            q, k, v = self._qkv(mixed, total, dtype)
             g, beta = self._gate_params(a, b)
             g = g.reshape(1, total, self.num_v_heads)
             beta = beta.float().reshape(1, total, self.num_v_heads)
@@ -223,4 +310,4 @@ class GatedDeltaNet(BaseOP):
         return self.out_proj.forward(out)
 
 
-__all__ = ["GatedDeltaNet"]
+__all__ = ["GDN_QKV", "GatedDeltaNet", "gdn_qkv_rows"]

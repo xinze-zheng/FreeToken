@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import glob
 import json
 import os
@@ -78,8 +79,29 @@ def safetensors_weight_map(folder: str) -> dict[str, str]:
     return weight_map
 
 
+_shared_reads = False
+
+
+@contextlib.contextmanager
+def shared_checkpoint_reads():
+    """Within it, the processes of one host that read the same checkpoint at once share its page cache: the readers go
+    through the cache and nothing drops it, so the disk serves each byte about once (O_DIRECT reads it once per process)."""
+    global _shared_reads
+    prev, _shared_reads = _shared_reads, True
+    try:
+        yield
+    finally:
+        _shared_reads = prev
+
+
+def checkpoint_reads_shared() -> bool:
+    return _shared_reads
+
+
 def drop_page_cache(path: str) -> None:
     """drop a file's page cache: banks + full checkpoint cache don't both fit in host RAM (OOM)."""
+    if _shared_reads:
+        return
     try:
         fd = os.open(path, os.O_RDONLY)
         try:

@@ -256,16 +256,16 @@ def _mixed_expert_banks(model_path, model_config, layer_methods, device, dummy, 
 _PARALLEL_CHUNK = 8 << 20  # default O_DIRECT chunk for the parallel reader
 
 
-def _method_expert_banks(model_path, model_config, method, device, dummy, parallel, workers, chunk, layer_sink=None, resident=False) -> ExpertBanks:
+def _method_expert_banks(model_path, model_config, method, device, dummy, parallel, workers, chunk, layer_sink=None, resident=False, shard=None) -> ExpertBanks:
     from freetoken.moe.expert_pieces import iter_expert_pieces
 
     num_layers = model_config.num_moe_layers
     if dummy:
-        return build_expert_banks(method, num_layers, None, device=device, dummy=True, resident=resident)
+        return build_expert_banks(method, num_layers, None, device=device, dummy=True, resident=resident, shard=shard)
     pieces = iter_expert_pieces(
         model_path, model_config, method.kind, parallel=parallel, workers=workers, chunk=chunk
     )
-    return build_expert_banks(method, num_layers, pieces, device=device, layer_sink=layer_sink, resident=resident)
+    return build_expert_banks(method, num_layers, pieces, device=device, layer_sink=layer_sink, resident=resident, shard=shard)
 
 
 def _host_ram_fits_parallel(model_path: str, readers: int = 1) -> bool:
@@ -355,6 +355,7 @@ def load_expert_banks(
     layer_residency: list[str] | None = None,
     resident: bool = False,
     layer_methods: list | None = None,
+    shard: Interval | None = None,
 ) -> ExpertBanks:
     """Load (or fabricate, with ``dummy=True``) the expert banks. Two paths, both returning
     the same normalized ``ExpertBanks`` and both pinning after fill:
@@ -381,6 +382,7 @@ def load_expert_banks(
     Applied labels are echoed on ``ExpertBanks.layer_residency``; a loader that settles some other way leaves it ``None`` (CPU-layer decode still works on pinned banks, it just saves no pin quota).
 
     ``resident`` (with ``method``): the banks land on ``device`` for the resident 'fused' experts; no host bank outlives the load.
+    ``shard`` (with ``resident``): pack only that slice of every expert's intermediate dim, for experts split across GPUs.
 
     ``layer_methods`` (one bound method per MoE layer) serves experts of several formats: each
     format fills its own layers and the banks merge over the union of roles (``merge_expert_banks``).
@@ -392,7 +394,9 @@ def load_expert_banks(
         raise ValueError("experts of several formats do not support --moe-cpu-layers")
     if resident:
         assert method is not None and layer_sink is None and layer_residency is None
-    if model_path and is_ftw_checkpoint(model_path) and not dummy:
+    if shard is not None and not (resident and not mixed):
+        raise ValueError("a slice of the experts loads here only as resident banks of one format; offloaded slices load as placed banks")
+    if model_path and is_ftw_checkpoint(model_path) and not dummy and shard is None:
         if resident:
             banks = load_ftw_banks_to_device(model_path, num_layers=model_config.num_moe_layers, device=device, workers=workers, chunk=chunk)
         else:
@@ -444,7 +448,7 @@ def load_expert_banks(
             return load_gguf_expert_banks(model_path, model_config.num_moe_layers, first_layer=model_config.first_k_dense_replace, dummy=dummy, device=device if resident else None)
         if method is None:
             raise ValueError("the experts of a raw checkpoint are packed by the offload layers' MoE quant method; pass method=")
-        return _method_expert_banks(model_path, model_config, method, device, dummy, par, workers, chunk, layer_sink, resident)
+        return _method_expert_banks(model_path, model_config, method, device, dummy, par, workers, chunk, layer_sink, resident, shard)
 
     with requested_residency(layer_residency) as residency_plan:
         try:

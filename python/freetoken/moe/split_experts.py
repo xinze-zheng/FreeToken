@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Mapping, Sequence
 import torch
 
 from freetoken.layers.quantization import QuantKind
-from freetoken.moe import is_offload_moe_strategy, split_check
+from freetoken.moe import split_check
 from freetoken.utils import init_logger
 
 if TYPE_CHECKING:
@@ -35,15 +35,21 @@ def _merge_node_cores(rank_node_cores: Sequence[Mapping[int | None, Sequence[int
 
 
 class SplitExperts:
-    def __init__(self, placement: ExpertPlacement, rank: int):
-        self.placement = placement
+    def __init__(self, placement: ExpertPlacement | None, rank: int, shard: Interval | None = None):
+        self.placement = placement  # None: resident experts, kept whole-width nowhere but on the GPUs
         self.rank = rank
+        # this rank's slice of the intermediate dim
+        self.shard = shard if shard is not None else placement.gpu[rank]
 
     @classmethod
-    def place(cls, config: EngineConfig, method, layer_methods, *, device, cpu_group) -> SplitExperts:
-        """Place split routed experts over ``get_parallel().tp`` (a collective over ``cpu_group``). ``method`` is the offload
-        expert method the layers bind at a provisional whole-width shard, ``layer_methods`` the per-layer ones when they differ."""
+    def place(
+        cls, config: EngineConfig, method, layer_methods, *, device, cpu_group, resident: bool = False,
+    ) -> SplitExperts:
+        """Place split routed experts over ``get_parallel().tp`` (a collective over ``cpu_group``). ``method`` is the expert
+        method the layers bind at a provisional whole-width shard, ``layer_methods`` the per-layer ones when they differ;
+        ``resident``: the experts stay on the GPUs (--moe-strategy fused), so only their GPU slices are placed."""
         from freetoken.distributed import get_parallel
+        from freetoken.layers.quantization.moe.shard import Interval
         from freetoken.moe.expert_banks import is_mixed
         from freetoken.moe.placement import gpu_numa_node, node_physical_cores, plan_expert_placement
 
@@ -52,9 +58,7 @@ class SplitExperts:
         intermediate = model_config.moe_intermediate_size
         if tp.size != config.tp_info.size:
             raise ValueError(f"TP group of {tp.size} ranks in a world of {config.tp_info.size} is not served")
-        if not is_offload_moe_strategy(config.moe_strategy):
-            raise ValueError("--tp splits the routed experts across GPUs only when they are offloaded; use --moe-strategy offload, hybrid or cpu")
-        if config.moe_prefill_hit_d2d:
+        if config.moe_prefill_hit_d2d and not resident:
             raise ValueError("routed experts split across GPUs do not combine with --moe-prefill-hit-d2d")
         if method is None or is_mixed(layer_methods) or method.kind is QuantKind.GGUF:
             raise ValueError("routed experts split across GPUs must all be in one non-GGUF format")
@@ -80,6 +84,16 @@ class SplitExperts:
                 f"GPUs that split the routed experts share host banks packed for one {method.kind} expert kernel, but they picked "
                 f"{kernels} (by rank); pass --quant-backend moe.{method.kind.value}=<name> with a kernel every GPU runs"
             )
+        if resident:
+            slices = Interval.balanced(intermediate, tp.size, align=slicing.alignment)
+            shard = slices[tp.rank]
+            widths = [s.width for s in slices]
+            if len(set(widths)) == 1:
+                logger.info_rank0(f"resident routed experts: each of {tp.size} GPUs keeps a {shard.width}-wide slice of every expert")
+            else:
+                logger.info_rank0(f"resident routed experts: {tp.size} GPUs split {intermediate} into {widths}")
+            _enable_split_check(config, cpu_group, hybrid_split=False)
+            return cls(None, tp.rank, shard)
         cpu = model_config.decode_target in ("cpu", "hybrid")
         nodes = [node for _, node, *_ in records]
         node_cores = _merge_node_cores([r[2] for r in records])
@@ -100,22 +114,14 @@ class SplitExperts:
             node_cores=node_cores if cpu else None, threads=config.moe_cpu_threads,
         )
         logger.info_rank0(placement.describe())
-        if split_check.ENABLED:
-            split_check.enable(cpu_group, hybrid_split=cpu and mode == "numa")
-            object.__setattr__(config, "cuda_graph_bs", [])  # the check syncs the host at every MoE layer
-            logger.info_rank0("FREETOKEN_CHECK_SPLIT_EXPERTS=1: comparing every MoE layer's routes across ranks, without CUDA graphs")
+        _enable_split_check(config, cpu_group, hybrid_split=cpu and mode == "numa")
         return cls(placement, tp.rank)
-
-    @property
-    def shard(self) -> Interval:
-        """This rank's slice of the intermediate dim."""
-        return self.placement.gpu[self.rank]
 
     @property
     def shares_cpu_pools(self) -> bool:
         """Some rank computes its CPU share of the routes in another rank's pool (--moe-host-pool numa), so the ranks on a
         node must split the routes between GPU and CPU alike."""
-        return len(self.placement.pools) < self.placement.world_size
+        return self.placement is not None and len(self.placement.pools) < self.placement.world_size
 
     def load_banks(self, config: EngineConfig, method, device):
         """This rank's host banks: its own slice, or its NUMA node's shared one.
@@ -191,6 +197,13 @@ class SplitExperts:
         cache.shares_cpu_pool = True
         leave_cores_to_pool(c for p in self.placement.pools for c in p.cores)
         return None
+
+
+def _enable_split_check(config: EngineConfig, cpu_group, *, hybrid_split: bool) -> None:
+    if split_check.ENABLED:
+        split_check.enable(cpu_group, hybrid_split=hybrid_split)
+        object.__setattr__(config, "cuda_graph_bs", [])  # the check syncs the host at every MoE layer
+        logger.info_rank0("FREETOKEN_CHECK_SPLIT_EXPERTS=1: comparing every MoE layer's routes across ranks, without CUDA graphs")
 
 
 __all__ = ["SplitExperts"]

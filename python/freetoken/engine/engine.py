@@ -524,6 +524,12 @@ class ForwardOutput(NamedTuple):
 
 
 class Engine:
+    # routed experts split across TP ranks (set in __init__)
+    split_experts: Any = None
+    # experts split unevenly: how many more bytes the widest rank's resident banks and each of its cache slots take
+    _uneven_bank_bytes: int = 0
+    _uneven_slot_bytes: int = 0
+
     def __init__(self, config: EngineConfig):
         assert not torch.cuda.is_initialized()
         tp = ParallelGroup(rank=config.tp_info.rank, size=config.tp_info.size)
@@ -556,6 +562,8 @@ class Engine:
         self._baseline_free = free_min  # rebuild baseline: cross-rank MIN, deterministic across ranks
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
+        # before the placement's meta-device build, whose attention layers make their rotary tables
+        set_rope_device(self.device)
         # the routed experts split across the TP ranks, their input all-reduced by attention
         self.split_experts = (
             self._place_experts(config)
@@ -564,7 +572,6 @@ class Engine:
         )
 
         # ======================= Model initialization ========================
-        set_rope_device(self.device)
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self._load_weights(config)
@@ -630,7 +637,8 @@ class Engine:
             )
 
         # ======================= KV cache initialization ========================
-        new_free = self._sync_get_memory()[1]
+        # the cross-rank MAX free, less the known shortfall of the widest expert slice (uneven splits), which must fit too
+        new_free = self._sync_get_memory()[1] - self._uneven_bytes
         # The engine measures the budget and settles the sibling GDN state pool's bytes
         # off it; the KV pool family owns every geometry-specific formula behind the rest.
         available_memory = _startup_kv_budget(config.memory_ratio, init_free_memory, new_free)
@@ -719,17 +727,31 @@ class Engine:
             self._warmup_prefill()
 
     def _place_experts(self, config: EngineConfig):
-        """Place split routed experts (``moe/split_experts.py``) and record this rank's interval on ``ParallelState``."""
+        """Place split routed experts (``moe/split_experts.py``) and record this rank's interval on ``ParallelState``.
+
+        Resident ('fused') experts get only their GPU slices, each rank packing its own from the checkpoint."""
         from freetoken.layers.quantization.moe.shard import Interval
         from freetoken.moe.split_experts import SplitExperts
 
         state = get_parallel()
+        resident = not is_offload_moe_strategy(config.moe_strategy)
         # the kernel the sharded layers will bind: a provisional whole-width shard selects among the kernels that serve one
         state.expert_shard = Interval(0, config.model_config.moe_intermediate_size)
         model = _meta_model(config, config.model_config.decode_target)
+        if resident:
+            layers = list(iter_moe_layers(model))
+            if any(isinstance(layer, OffloadMoELayer) for layer in layers):
+                raise ValueError(
+                    f"{type(model).__name__} offloads its routed experts whatever the strategy; "
+                    "under --tp use --moe-strategy offload, hybrid or cpu"
+                )
+            layer_methods = [layer.quant_method for layer in layers]
+            method = layer_methods[0] if layer_methods else None
+        else:
+            method, layer_methods = shared_offload_method(model), offload_layer_methods(model)
         split = SplitExperts.place(
-            config, shared_offload_method(model), offload_layer_methods(model),
-            device=self.device, cpu_group=self.tp_cpu_group,
+            config, method, layer_methods,
+            device=self.device, cpu_group=self.tp_cpu_group, resident=resident,
         )
         state.expert_shard = split.shard
         return split
@@ -809,18 +831,35 @@ class Engine:
         )
 
     def _load_resident_experts(self, config: EngineConfig, layers) -> None:
-        with _weight_load_context():
-            banks = load_expert_banks(
-                config.model_path,
-                config.model_config,
-                method=layers[0].quant_method,
-                device=self.device,
-                dummy=config.use_dummy_weight,
-                parallel={"serial": False, "parallel": True}.get(config.expert_load, None),
-                resident=True,
-                layer_methods=[layer.quant_method for layer in sorted(layers, key=lambda layer: layer.layer_id)],
-            )
+        from freetoken.models.loader import shared_checkpoint_reads
+
+        # split experts: every rank of the host reads the whole checkpoint at once and keeps its slice. They share its page
+        # cache, so the disk serves it about once, and each takes its share of the cores, or the intra-op pools oversubscribe them
+        threads = torch.get_num_threads()
+        if self.split_experts:
+            torch.set_num_threads(max(1, threads // config.tp_info.size))
+        try:
+            with _weight_load_context(), shared_checkpoint_reads() if self.split_experts else contextlib.nullcontext():
+                banks = load_expert_banks(
+                    config.model_path,
+                    config.model_config,
+                    method=layers[0].quant_method,
+                    device=self.device,
+                    dummy=config.use_dummy_weight,
+                    parallel={"serial": False, "parallel": True}.get(config.expert_load, None),
+                    resident=True,
+                    layer_methods=[layer.quant_method for layer in sorted(layers, key=lambda layer: layer.layer_id)],
+                    shard=self.split_experts.shard if self.split_experts else None,
+                )
+        finally:
+            torch.set_num_threads(threads)
         attach_resident_banks(layers, banks)
+        if self.split_experts:
+            # unevenly split experts leave the ranks different resident weights
+            mine = sum(t.nbytes for per_layer in banks.sources.values() for t in per_layer if t is not None)
+            both = torch.tensor([mine, -mine], dtype=torch.int64)
+            torch.distributed.all_reduce(both, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
+            self._uneven_bank_bytes = -int(both[1].item()) - int(both[0].item())
 
     @torch.inference_mode()
     def _warmup_encoders(self) -> None:
@@ -862,7 +901,7 @@ class Engine:
         Pure glue over the Phase-1 budget policy; isolated here so it is unit-testable
         without a GPU. Reused by the Phase-2 runtime rebuild.
         """
-        from freetoken.engine.cache_budget import expert_bytes_per_slot, resolve_moe_cache_auto
+        from freetoken.engine.cache_budget import resolve_moe_cache_auto
 
         cache_per_page, fixed_cache_size, page_tokens, min_reserve = self._pool_cls.kv_cost(config)
         fixed_cache_size += state_pool_bytes(config)  # sibling GDN state pool, engine-summed
@@ -871,7 +910,7 @@ class Engine:
         cache_per_page += draft_page
         num_experts = config.model_config.num_experts
         total_experts = config.model_config.num_moe_layers * num_experts
-        per_expert_bytes = expert_bytes_per_slot(banks.sources if slot_sources is None else slot_sources)
+        per_expert_bytes = self._expert_slot_bytes(banks.sources if slot_sources is None else slot_sources)[1]
         return resolve_moe_cache_auto(
             baseline_free=self._baseline_free,
             weights_bytes=self._weights_bytes,
@@ -965,7 +1004,7 @@ class Engine:
         if probe:
             cpu_layer_ids = probed
             decode_target, split_residency = self._residency_split(config, cpu_layer_ids, method, capped=True)
-        from freetoken.engine.cache_budget import expert_bytes_per_slot, layer_bank_bytes, layer_slot_bytes
+        from freetoken.engine.cache_budget import layer_bank_bytes, layer_slot_bytes
 
         source_runs, slot_sources = self.split_experts.slot_rows(config, method, banks) if self.split_experts else (None, banks.sources)
         self._moe_layer_slot_bytes = layer_slot_bytes(slot_sources)
@@ -1016,11 +1055,13 @@ class Engine:
                 f"num_pages={pages} (prefill_overlap={overlap})"
             )
         elif config.moe_cache_mem is not None:
-            per_slot = expert_bytes_per_slot(slot_sources)
+            per_slot = self._expert_slot_bytes(slot_sources)[1]
             size = min(config.moe_cache_mem // per_slot, size_cap)
             # per_slot is a mean over layers, so with pools of different slot sizes the split can exceed the budget: shrink until it fits
             while size > 0 and self._moe_pool_bytes(split_slots(size, pools, self._moe_expert_counts)) > config.moe_cache_mem:
                 size -= 1
+            # that fit uses this rank's slot sizes: an uneven expert split takes the smallest fit, so the ranks agree
+            size = self._rank_min(size)
             overlap = config.moe_prefill_overlap and size >= 2 * config.model_config.num_experts
             object.__setattr__(config, "moe_cache_size", size)
             object.__setattr__(config, "moe_prefill_overlap", overlap)
@@ -1034,6 +1075,8 @@ class Engine:
             object.__setattr__(config, "moe_cache_size", max(config.moe_cache_size, size))
             logger.info_rank0(f"MoE backend 'cpu': {len(pools)} slot pools, prefill double buffer of moe_cache_size={config.moe_cache_size}")
         _require_offload_cache_size(config.moe_cache_size, config.model_config.num_experts)
+        narrowest, widest = self._expert_slot_bytes(slot_sources)
+        self._uneven_slot_bytes = widest - narrowest
         pool_sizes = split_slots(config.moe_cache_size, pools, self._moe_expert_counts)
         if len(pools) > 1:
             logger.info_rank0(
@@ -1301,7 +1344,8 @@ class Engine:
         )
         min_free_memory = int(free_mem_tensor[0].item())
         max_free_memory = -int(free_mem_tensor[1].item())
-        if max_free_memory - min_free_memory > 2 * 1024 * 1024 * 1024:
+        # unevenly split experts give the ranks expert caches of different sizes (see _expert_slot_bytes)
+        if max_free_memory - min_free_memory > 2 * 1024 * 1024 * 1024 + self._uneven_bytes:
             logger.error(
                 f"Memory across TP ranks are imbalanced:"
                 f" min {mem_GB(min_free_memory)}, max {mem_GB(max_free_memory)}"
@@ -1309,6 +1353,34 @@ class Engine:
             raise RuntimeError("Memory across TP ranks are imbalanced")
 
         return min_free_memory, max_free_memory
+
+    def _expert_slot_bytes(self, slot_sources) -> tuple[int, int]:
+        """The narrowest and the widest rank's bytes per expert slot. Experts split unevenly (``Interval.balanced``) give
+        the ranks slots of different sizes; every rank sizes its expert cache and KV pages from the widest, so the
+        ranks' schedulers, which must decide alike, all run one plan."""
+        from freetoken.engine.cache_budget import expert_bytes_per_slot
+
+        mine = expert_bytes_per_slot(slot_sources)
+        if not self.split_experts:
+            return mine, mine
+        both = torch.tensor([mine, -mine], dtype=torch.int64)
+        torch.distributed.all_reduce(both, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
+        return int(both[0].item()), -int(both[1].item())
+
+    @property
+    def _uneven_bytes(self) -> int:
+        """How much less GPU memory the widest rank's expert slice leaves it than the narrowest's (0 for even splits):
+        its resident banks and its slots of the expert cache at the cache's current size."""
+        cache = getattr(self, "moe_offload_cache", None)
+        return self._uneven_bank_bytes + self._uneven_slot_bytes * (cache.cache_size if cache is not None else 0)
+
+    def _rank_min(self, value: int) -> int:
+        """``value``'s minimum over the ranks when experts are split: a size each rank fit to its own expert slice."""
+        if not self.split_experts:
+            return value
+        t = torch.tensor([value], dtype=torch.int64)
+        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
+        return int(t.item())
 
     def _target_moe_and_expert_bytes(self, moe_cache_size: int | None, pool_sizes: list[int] | None) -> tuple[int, int]:
         cache = self.moe_offload_cache
