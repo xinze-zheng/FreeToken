@@ -136,3 +136,56 @@ def test_rebuild_shrink_and_engine_wiring():
     pool.rebuild_from_config(config=None, num_pages=63)
     assert pool.latent_rows(0).shape[0] == 64  # 63 + 1 dummy page
     assert pool.index_k_cache(0).shape[0] == 64
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_context_split_rows_interleave_into_the_whole_pool(size):
+    from types import SimpleNamespace
+
+    from freetoken.distributed import ParallelGroup
+    from freetoken.kvcache import create_kvcache_pool
+    from freetoken.kvcache.base import UNSPLIT, KVSplit
+    from freetoken.kvcache.dsa_pool import KPOOL_PAGE_SIZE, KpoolDSAKVCache
+    from freetoken.kvcache.format import NONE
+    from freetoken.models.config import FullAttentionGroupConfig, ModelConfig, RotaryConfig
+
+    rc = RotaryConfig(head_dim=LATENT, rotary_dim=16, max_position=4096, base=1e4, scaling=None)
+    model_config = ModelConfig(
+        num_layers=2, num_qo_heads=4, num_kv_heads=1, head_dim=LATENT, hidden_size=64, vocab_size=64, num_experts=0,
+        intermediate_size=128, rms_norm_eps=1e-6, hidden_act="silu", tie_word_embeddings=False, num_experts_per_tok=0,
+        moe_intermediate_size=0, norm_topk_prob=False, model_type="test_mla", architectures=("TestMLA",),
+        rotary_config=rc,
+        attention_groups=(FullAttentionGroupConfig(
+            name="full", layer_ids=(0, 1), num_kv_heads=1, head_dim=LATENT, rotary_config=rc, mla=True,
+            index_head_dim=IDX_DIM, num_index_layers=1, index_ratio=4,
+        ),),
+    )
+    pages, page = 5, KPOOL_PAGE_SIZE
+    g = torch.Generator(device="cuda").manual_seed(3)
+    out_loc = torch.randperm(pages * page, device="cuda", generator=g)[:150]
+    c_kv = torch.randn(150, LATENT - 16, device="cuda", dtype=torch.bfloat16, generator=g)
+    k_rope = torch.randn(150, 16, device="cuda", dtype=torch.bfloat16, generator=g)
+    idx_rows = torch.randperm(pages * page // 4, device="cuda", generator=g)[:40]
+    k_idx = torch.randn(40, IDX_DIM, device="cuda", dtype=torch.bfloat16, generator=g)
+
+    def build(split):
+        pool = create_kvcache_pool(model_config=model_config, num_pages=pages, page_size=page, dtype=torch.bfloat16,
+                                   device=torch.device("cuda"), num_req_slots=3, split=split)
+        assert isinstance(pool, KpoolDSAKVCache)
+        pool.store_kv(c_kv, k_rope, out_loc, layer_id=1)
+        pool.store_index_k(k_idx, idx_rows, slot=0)
+        config = SimpleNamespace(model_config=model_config, page_size=page, dtype=torch.bfloat16, kv_split=split,
+                                 kv_format=NONE)
+        allocated = sum(pool.latent_rows(layer).nbytes for layer in (0, 1))
+        allocated += pool.index_k_cache(0)[: pool.cmp_scratch_base].nbytes
+        assert type(pool).kv_cost(config)[0] * pages == allocated, split
+        return pool
+
+    whole = build(UNSPLIT)
+    shards = [build(KVSplit(UNSPLIT.heads, rows=ParallelGroup(rank, size))) for rank in range(size)]
+    for pool in shards:
+        assert pool.latent_rows(1).shape == (pages * page // size, LATENT)
+        assert torch.equal(pool.index_k_cache(0)[idx_rows], k_idx)
+    stripe = torch.stack([pool.latent_rows(1) for pool in shards], dim=1).view(-1, LATENT)
+    assert torch.equal(stripe[out_loc], whole.latent_rows(1)[out_loc])
+    assert torch.equal(stripe[out_loc], torch.cat((c_kv, k_rope), -1))

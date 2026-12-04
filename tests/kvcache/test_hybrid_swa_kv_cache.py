@@ -96,19 +96,9 @@ def _kv_group_specs():
     )
 
 
-def _patch_tp(monkeypatch) -> None:
-    from freetoken.distributed.info import DistributedInfo
-
-    monkeypatch.setattr(
-        "freetoken.kvcache.hybrid_swa_pool.get_tp_info",
-        lambda: DistributedInfo(rank=0, size=1),
-    )
-
-
-def test_hybrid_swa_cache_maps_layers_to_physical_groups(monkeypatch):
+def test_hybrid_swa_cache_maps_layers_to_physical_groups():
+    from freetoken.kvcache.base import UNSPLIT
     from freetoken.kvcache.hybrid_swa_pool import HybridSWAKVCache
-
-    _patch_tp(monkeypatch)
 
     pool = HybridSWAKVCache(
         groups=_kv_group_specs(),
@@ -118,6 +108,7 @@ def test_hybrid_swa_cache_maps_layers_to_physical_groups(monkeypatch):
         num_swa_tokens=32,
         dtype=torch.bfloat16,
         device=torch.device("cpu"),
+        split=UNSPLIT,
     )
 
     assert pool.full_num_tokens == 64
@@ -132,11 +123,10 @@ def test_hybrid_swa_cache_maps_layers_to_physical_groups(monkeypatch):
     assert pool.v_cache(0).shape == (32, 1, 8, 256)
 
 
-def test_create_kvcache_pool_uses_hybrid_swa_cache(monkeypatch):
+def test_create_kvcache_pool_uses_hybrid_swa_cache():
     from freetoken.kvcache import create_kvcache_pool
+    from freetoken.kvcache.base import UNSPLIT
     from freetoken.kvcache.hybrid_swa_pool import HybridSWAKVCache
-
-    _patch_tp(monkeypatch)
 
     pool = create_kvcache_pool(
         model_config=_hybrid_model_config(),
@@ -144,6 +134,7 @@ def test_create_kvcache_pool_uses_hybrid_swa_cache(monkeypatch):
         page_size=16,
         dtype=torch.bfloat16,
         device=torch.device("cpu"),
+        split=UNSPLIT,
     )
 
     assert isinstance(pool, HybridSWAKVCache)

@@ -51,9 +51,18 @@ class LinearStatePool:
         num_slots: int,
         dtype: torch.dtype,
         device: torch.device,
-        split: KVSplit = UNSPLIT,
+        tp_size: int | None = None,
         slot_states: tuple[SlotStateSpec, ...] = (),
+        *,
+        split: KVSplit | None = None,
     ) -> None:
+        if split is None:
+            if tp_size is not None:
+                from freetoken.distributed import DistributedInfo
+
+                split = KVSplit(DistributedInfo(0, tp_size))
+            else:
+                split = UNSPLIT
         self._group = group
         self._num_slots = num_slots
         self._device = device
@@ -303,12 +312,16 @@ class LinearVerifyScratch:
 
 def linear_state_bytes_per_req(
     group: LinearGatedDeltaGroupConfig,
-    split: KVSplit,
+    split: KVSplit | int,
     dtype: torch.dtype,
     slot_states: tuple[SlotStateSpec, ...] = (),
 ) -> int:
     """Linear-state bytes for one request across all linear layers (this rank's share), plus any
     declared slot_states."""
+    if isinstance(split, int):
+        from freetoken.distributed import DistributedInfo
+
+        split = KVSplit(DistributedInfo(0, split))
     n_layers, local_conv_dim, local_v_heads, _ = _linear_local_dims(group, split)
 
     conv_elems = local_conv_dim * (group.conv_kernel_dim - 1)

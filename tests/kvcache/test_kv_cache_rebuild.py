@@ -305,6 +305,7 @@ def test_dsv4_rebuild_from_config_builds_the_pool_sizes_and_attaches_the_table()
         dsv4_window_unit_bytes,
     )
     from freetoken.kvcache.dsv4.v4_pool import DSV4PagedKVCache
+    from freetoken.kvcache.base import UNSPLIT
     from freetoken.models.deepseek_v4.args import DeepseekV4Args
 
     P, mrr = 128, 1
@@ -314,6 +315,7 @@ def test_dsv4_rebuild_from_config_builds_the_pool_sizes_and_attaches_the_table()
     )
     config = SimpleNamespace(
         max_seq_len=512, page_size=P, max_running_req=mrr, cache_type="swa_radix",
+        kv_split=UNSPLIT,
         swa_full_tokens_ratio=0.5, swa_num_pages_override=None,
         model_config=SimpleNamespace(dsv4_args=args),
     )
