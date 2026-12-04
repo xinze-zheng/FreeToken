@@ -48,7 +48,7 @@ from .sample import BatchSamplingArgs, Sampler
 from .spec_protocol import SpecRuntime
 from freetoken.kvcache import create_kv_pool, resolve_pool_class
 from freetoken.kvcache.format import FP8_DS_MLA, NONE, NVFP4_DS_MLA, KVFormat
-from freetoken.kvcache.base import CacheRebuildRejected
+from freetoken.kvcache.base import CacheRebuildRejected, KVSplit
 from freetoken.kvcache.cache_status import _supports_swa_ratio
 from freetoken.kvcache.linear_state_pool import (
     _linear_pool_min_slots, _linear_pool_num_slots, state_pool_bytes,
@@ -307,6 +307,8 @@ def _validate_attention_backend_choice(config, override, required: frozenset[Att
                 f"--kv-cache-dtype {kv_format.name}: backend {part!r} cannot read that format, "
                 f"got {config.attention_backend!r}."
             )
+        if getattr(config, "enable_dcp", False) and not info.context_parallel:
+            raise ValueError(f"--enable-dcp: backend {part!r} cannot attend KV rows split by context")
         if AttnType.SWA in required and not info.consumes_attn_spec:
             # SWA models drive window/sinks/sm_scale through the per-call AttentionSpec;
             # a backend that drops it would attend with the wrong window silently.
@@ -355,7 +357,9 @@ def _validate_attention_backend_choice(config, override, required: frozenset[Att
             (s.index_ratio for s in model_config.kv_cache_group_specs() if s.mla),
             default=1,
         )
-        want_page = 64 if _kpool_ratio > 1 else 1
+        from freetoken.kvcache.dsa_pool import KPOOL_PAGE_SIZE
+
+        want_page = KPOOL_PAGE_SIZE if _kpool_ratio > 1 else 1
         if config.page_size != want_page:
             logger.warning_rank0(
                 f"Page size {config.page_size} is auto-adjusted to {want_page} "
@@ -526,10 +530,17 @@ class ForwardOutput(NamedTuple):
 class Engine:
     def __init__(self, config: EngineConfig):
         assert not torch.cuda.is_initialized()
+        if config.enable_dcp:
+            if config.tp_info.size == 1:
+                raise ValueError("--enable-dcp splits the KV over the tensor-parallel ranks; pass --tp 2 or more with it")
+            if config.use_pynccl:
+                raise ValueError("--enable-dcp runs its collectives on torch NCCL; pass --disable-pynccl with it")
         tp = ParallelGroup(rank=config.tp_info.rank, size=config.tp_info.size)
-        set_parallel_state(ParallelState(tp=tp))
+        dcp = ParallelGroup(rank=config.tp_info.rank, size=config.tp_info.size) if config.enable_dcp else None
+        set_parallel_state(ParallelState(tp=tp, dcp=dcp))
         # True when the family opts into ShardSpec dense slicing + split routed experts under --tp > 1
-        self._uses_shard_specs = _validate_parallel(config, tp)
+        self._uses_shard_specs = _validate_parallel(config, tp, dcp=dcp)
+        object.__setattr__(config, "kv_split", KVSplit(heads=tp, rows=dcp))
         set_tp_info(rank=config.tp_info.rank, size=config.tp_info.size)
         set_quant_backend(_adjust_ftw_quant_backend(config.model_path, QuantBackend.parse(config.quant_backend)))
         _ensure_expandable_segments()  # before the first CUDA allocation below
@@ -656,7 +667,7 @@ class Engine:
                 num_slots=_linear_pool_num_slots(config),
                 dtype=self.dtype,
                 device=self.device,
-                tp_size=config.tp_info.size,
+                split=config.kv_split,
                 slot_states=config.slot_states,
             )
             self.ctx.linear_state_pool = self.linear_state_pool
@@ -677,10 +688,12 @@ class Engine:
         self.kv_cache.attach_page_table(self.page_table)
         if tp.size > 1 and not tp.is_bound:
             raise RuntimeError("TP ParallelGroup communicator was not bound before serving")
+        if dcp is not None and not dcp.is_bound:
+            raise RuntimeError("DCP ParallelGroup communicator was not bound before serving")
 
         # ======================= Attention backend initialization ========================
         self.ctx.attn_backend = self.attn_backend = create_attention_backend(
-            config.attention_backend, config.model_config
+            config.attention_backend, config.model_config, context=dcp
         )
         self.linear_backend = LinearAttnBackend(self.device, self.linear_state_pool) if self.linear_state_pool is not None else None
 
@@ -763,6 +776,15 @@ class Engine:
             tp_cpu_group = torch.distributed.new_group(backend="gloo")
             assert tp_cpu_group is not None
             get_parallel().tp.bind(TorchDistributedImpl(group=None))
+        dcp = get_parallel().dcp
+        if dcp is not None:
+            dcp_group = torch.distributed.new_group(ranks=list(range(dcp.size)), backend="nccl")
+            if (torch.distributed.get_rank(dcp_group), torch.distributed.get_world_size(dcp_group)) != (dcp.rank, dcp.size):
+                raise ValueError(
+                    f"this process is rank {torch.distributed.get_rank(dcp_group)} of "
+                    f"{torch.distributed.get_world_size(dcp_group)} in the DCP group, not {dcp.rank} of {dcp.size}"
+                )
+            dcp.bind(TorchDistributedImpl(group=dcp_group, owns_group=True))
         return tp_cpu_group
 
     def _load_weights(self, config: EngineConfig) -> None:
@@ -2054,7 +2076,7 @@ def _check_layer_formats(banks, layer_methods) -> None:
         )
 
 
-def _validate_parallel(config: EngineConfig, tp: ParallelGroup) -> bool:
+def _validate_parallel(config: EngineConfig, tp: ParallelGroup, *, dcp: ParallelGroup | None = None) -> bool:
     """Run the family's early parallel validator for --tp > 1; returns True when it opts into ShardSpec + split experts."""
     if tp.size == 1:
         return False
@@ -2064,6 +2086,7 @@ def _validate_parallel(config: EngineConfig, tp: ParallelGroup) -> bool:
         config.model_config,
         tp,
         model_path=None if config.use_dummy_weight else config.model_path,
+        dcp=dcp,
     )
 
 

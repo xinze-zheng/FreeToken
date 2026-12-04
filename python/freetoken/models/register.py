@@ -616,13 +616,28 @@ def checkpoint_quant_config(
 
 
 def validate_parallel(
-    model_config: ModelConfig, tp: "ParallelGroup", *, model_path: str | None = None
+    model_config: ModelConfig,
+    tp: "ParallelGroup",
+    *,
+    model_path: str | None = None,
+    dcp: "ParallelGroup | None" = None,
 ) -> bool:
     """Run the family's parallel validator for ``tp``; returns True when the family uses ShardSpec + split experts."""
-    spec = get_model_spec(model_config.architectures[0])
+    import inspect
+
+    arch = model_config.architectures[0]
+    spec = get_model_spec(arch)
     if spec.validate_parallel is None:
+        if dcp is not None:
+            raise ValueError(f"{arch} does not split its KV by context; drop --enable-dcp")
         return False
-    _load_attr(spec.module, spec.validate_parallel)(tp, model_config, model_path)
+    fn = _load_attr(spec.module, spec.validate_parallel)
+    if dcp is not None:
+        if "dcp" not in inspect.signature(fn).parameters:
+            raise ValueError(f"{arch} does not split its KV by context; drop --enable-dcp")
+        fn(tp, model_config, model_path, dcp=dcp)
+    else:
+        fn(tp, model_config, model_path)
     return True
 
 

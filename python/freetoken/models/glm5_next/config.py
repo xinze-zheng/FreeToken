@@ -254,7 +254,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None, *, dcp: ParallelGroup | None = None) -> None:
     """Validate GLM-5.3's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
     a, n = model_config.glm5_args, tp.size
     if n == 1:
@@ -270,6 +270,13 @@ def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | No
     for what, ok in splits.items():
         if not ok:
             raise ValueError(f"GLM-5.3 cannot split {what} {n} ways; pass a --tp that does")
+    if dcp is not None and dcp.size > 1:
+        from freetoken.kvcache.dsa_pool import KPOOL_PAGE_SIZE
+
+        if not any(s.mla and s.index_ratio > 1 for s in model_config.kv_cache_group_specs()):
+            raise ValueError("GLM-5.3 splits its KV by context only with the kpool DSA indexer; drop --enable-dcp")
+        if KPOOL_PAGE_SIZE % dcp.size:
+            raise ValueError(f"GLM-5.3 cannot split a {KPOOL_PAGE_SIZE}-token page's latent rows {dcp.size} ways")
     if model_path is not None:
         from freetoken.distributed.plan import validate_split_expert_checkpoint
 

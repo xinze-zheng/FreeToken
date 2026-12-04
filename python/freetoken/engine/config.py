@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, List, Mapping
 
 import torch
 from freetoken.distributed import DistributedInfo
+from freetoken.kvcache.base import KVSplit
 from freetoken.kvcache.format import KVFormat, resolve_kv_format
 from freetoken.layers.quantization import online_kinds, set_quant_config
 from freetoken.mm.config import ENCODER_SECTIONS, MultimodalConfig
@@ -25,6 +26,10 @@ class EngineConfig:
     model_path: str
     tp_info: DistributedInfo
     dtype: torch.dtype
+    # --enable-dcp: split the cached KV rows by context over every TP rank (keyword-only, so fields after keep positions)
+    enable_dcp: bool = field(default=False, kw_only=True)
+    # how this rank's KV and linear-state pools divide; the engine resolves it before any pool is sized
+    kv_split: KVSplit | None = field(default=None, init=False, repr=False)
     # --hf-overrides: applied to the checkpoint config the model is built from (cached_load_hf_config)
     hf_overrides: Mapping[str, Any] = field(default_factory=dict)
     max_running_req: int = 4

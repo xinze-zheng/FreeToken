@@ -163,7 +163,7 @@ def parse_vision_config(hf_config: Any) -> DSV4VisionConfig | None:
     )
 
 
-def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None, *, dcp: ParallelGroup | None = None) -> None:
     """Validate DeepSeek-V4's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
     a, n = model_config.dsv4_args, tp.size
     if n == 1:
@@ -179,6 +179,12 @@ def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | No
     for what, ok in splits.items():
         if not ok:
             raise ValueError(f"DeepSeek-V4 cannot split {what} {n} ways; pass a --tp that does")
+    if dcp is not None and dcp.size > 1:
+        for width in (a.head_dim, a.index_head_dim):
+            if width % dcp.size:
+                raise ValueError(f"DeepSeek-V4 cannot split a {width}-wide compressor state {dcp.size} ways; drop --enable-dcp")
+        if getattr(model_config, "is_multimodal", False):
+            raise ValueError("DeepSeek-V4 does not split image KV by context yet; pass --text-model-only or drop --enable-dcp")
     if model_path is not None:
         from freetoken.distributed.plan import validate_split_expert_checkpoint
 
