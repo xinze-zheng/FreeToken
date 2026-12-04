@@ -125,10 +125,12 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.flint", "FlintForCausalLM",
         packed_modules_mapping=_DENSE_PACKED + _EXPERTS_PACKED,
         unquantized_modules=("*.mlp.gate",),
+        validate_parallel="validate_parallel",
     ),
     "RicursiveForCausalLM": ModelSpec(
         "freetoken.models.ricursive", "RicursiveForCausalLM",
         packed_modules_mapping=_RICURSIVE_PACKED,
+        validate_parallel="validate_parallel",
     ),
     "RicursiveGGUFForCausalLM": ModelSpec(
         "freetoken.models.ricursive", "RicursiveForCausalLM",
@@ -139,6 +141,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.llama",
         "LlamaForCausalLM",
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp llama GGUF (Llama, Mistral): the llama model classes with every tensor in its packed ggml type
     "LlamaGGUFForCausalLM": ModelSpec(
@@ -152,16 +155,19 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.qwen2",
         "Qwen2ForCausalLM",
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="validate_parallel",
     ),
     "Qwen3ForCausalLM": ModelSpec(
         "freetoken.models.qwen3",
         "Qwen3ForCausalLM",
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="validate_parallel",
     ),
     "Qwen3MoeForCausalLM": ModelSpec(
         "freetoken.models.qwen3_moe",
         "Qwen3MoeForCausalLM",
         packed_modules_mapping=_DENSE_PACKED + _EXPERTS_PACKED,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp qwen2 / qwen3 / qwen3moe GGUF: the same model classes with every tensor in its packed ggml type
     "Qwen2GGUFForCausalLM": ModelSpec(
@@ -193,6 +199,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_QWEN_VL_PROCESSOR,
         encoders=_QWEN_VL_ENCODERS,
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="validate_parallel",
     ),
     "Qwen3VLMoeForConditionalGeneration": ModelSpec(
         "freetoken.models.qwen3_vl",
@@ -201,6 +208,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_QWEN_VL_PROCESSOR,
         encoders=_QWEN_VL_ENCODERS,
         packed_modules_mapping=_DENSE_PACKED + _STACKED_EXPERTS_PACKED,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp qwen3vl / qwen3vlmoe GGUF: the same model classes with every tensor in
     # its packed ggml type; a qwen3vl_merger mmproj adds the tower with its DeepStack mergers
@@ -226,6 +234,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.minimax_m2",
         "MiniMaxM2ForCausalLM",
         packed_modules_mapping=_DENSE_PACKED + _EXPERTS_W123_PACKED,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp minimax-m2 GGUF: the same model classes with every tensor in its packed ggml type
     "MiniMaxM2GGUFForCausalLM": ModelSpec(
@@ -247,12 +256,14 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_MINIMAX_M3_PACKED,
         mm_processor=_MINIMAX_M3_PROCESSOR,
         encoders=_MINIMAX_M3_ENCODERS,
+        validate_parallel="validate_parallel",
     ),
     # Text-only sibling (the text_config's own architectures entry).
     "MiniMaxM3SparseForCausalLM": ModelSpec(
         "freetoken.models.minimax_m3",
         "MiniMaxM3ForCausalLM",
         packed_modules_mapping=_MINIMAX_M3_PACKED,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp minimax-m3 GGUF: the same model classes with every tensor in its packed ggml type; a minimax_m3 mmproj adds the vision tower
     "MiniMaxM3GGUFForCausalLM": ModelSpec(
@@ -309,6 +320,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         unquantized_modules=(
             "embed", "head", "*.compressor.wkv", "*.compressor.wgate", "*.indexer.wk", "*.indexer.weights_proj", "vision.*", "aligner.*",
         ),
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp deepseek41 GGUF (text; unsloth DeepSeek-V4.1-Flash-1017-GGUF): the same model classes with every tensor in its packed ggml type
     "DeepseekV41GGUFForCausalLM": ModelSpec(
@@ -328,6 +340,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_QWEN3_5_PACKED,
         unquantized_modules=_QWEN3_5_UNQUANTIZED,
         spec_drafts=_QWEN3_5_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # text-only Qwen3.5 releases: text_config is the top-level config and there is no tower
     "Qwen3_5MoeForCausalLM": ModelSpec(
@@ -336,6 +349,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_QWEN3_5_PACKED,
         unquantized_modules=_QWEN3_5_UNQUANTIZED,
         spec_drafts=_QWEN3_5_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     "Qwen3_5ForCausalLM": ModelSpec(
         "freetoken.models.qwen3_5_moe",
@@ -343,6 +357,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_QWEN3_5_PACKED,
         unquantized_modules=_QWEN3_5_UNQUANTIZED,
         spec_drafts=_QWEN3_5_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp qwen35 / qwen35moe GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     # the MTP draft reads the nextn block llama.cpp keeps after the last decoder layer
@@ -382,6 +397,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         encoders=_QWEN_VL_ENCODERS,
         packed_modules_mapping=_QWEN4_EXP_PACKED,
         spec_drafts=_QWEN4_EXP_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp qwen4exp GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     "Qwen4ExpGGUFForCausalLM": ModelSpec(
@@ -407,6 +423,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_QWEN3_5_PACKED,
         unquantized_modules=_QWEN3_5_UNQUANTIZED,
         spec_drafts=_QWEN3_5_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # Muse-Glimmer-30B (model_type muse_glimmer): multimodal wrapper config (text tower in
     # text_config, weights under model.language_model.); the windowed ViT under
@@ -421,6 +438,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_DENSE_PACKED,
         mm_processor=_MUSE_GLIMMER_PROCESSOR,
         encoders=_MUSE_GLIMMER_ENCODERS,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp muse-glimmer GGUF: the same model classes with every tensor in its packed ggml type; a muse-glimmer mmproj adds the vision tower (images only)
     "MuseGlimmerGGUFForCausalLM": ModelSpec(
@@ -436,10 +454,12 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.mistral",
         "MistralForCausalLM",
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="validate_parallel",
     ),
     "Mistral3ForConditionalGeneration": ModelSpec(
         "freetoken.models.mistral",
         "MistralForCausalLM",
+        validate_parallel="validate_parallel",
     ),
     "Gemma4ForConditionalGeneration": ModelSpec(
         "freetoken.models.gemma4",
@@ -450,6 +470,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_GEMMA4_PROCESSOR,
         encoders=_GEMMA4_ENCODERS,
         spec_drafts=_GEMMA4_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     "Gemma4ForCausalLM": ModelSpec(
         "freetoken.models.gemma4",
@@ -457,6 +478,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         checkpoint_segments=_GEMMA4_SEGMENTS,
         packed_modules_mapping=_GEMMA4_PACKED,
         spec_drafts=_GEMMA4_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # the gemma-4-12B "Unified" release (model_type gemma4_unified): the gemma4 decoder with a dense feed-forward and a linear vision embedder in place of the ViT tower; audio is not wired
     "Gemma4UnifiedForConditionalGeneration": ModelSpec(
@@ -468,6 +490,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_GEMMA4_UNIFIED_PROCESSOR,
         encoders=_GEMMA4_ENCODERS,
         spec_drafts=_GEMMA4_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     "Gemma4UnifiedForCausalLM": ModelSpec(
         "freetoken.models.gemma4",
@@ -475,6 +498,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         checkpoint_segments=_GEMMA4_SEGMENTS,
         packed_modules_mapping=_GEMMA4_PACKED,
         spec_drafts=_GEMMA4_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp gemma4 GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     "Gemma4GGUFForCausalLM": ModelSpec(
@@ -504,6 +528,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.gpt_oss",
         "GptOssForCausalLM",
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp gpt-oss GGUF (gpt-oss-20b / 120b): the same model classes with every
     # tensor in its packed ggml type
@@ -518,6 +543,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.glm4_moe",
         "Glm4MoeForCausalLM",
         packed_modules_mapping=_EXPERTS_PACKED,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp glm4moe GGUF (GLM-4.5, 4.5-Air, 4.6, 4.7): the same model classes with every tensor in its packed ggml type
     "Glm4MoeGGUFForCausalLM": ModelSpec(
@@ -534,6 +560,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.glm_moe_dsa",
         "GlmMoeDsaForCausalLM",
         packed_modules_mapping=_EXPERTS_PACKED,
+        validate_parallel="validate_parallel",
     ),
     # GLM-5.3-Flash (model_type glm5_next): hybrid KDA linear attention (34/45 layers)
     # + NoPE-MLA/DSA with a kpool-compressed indexer (11/45), mHC x4 residual streams,
@@ -563,6 +590,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor="freetoken.mm.processors.inkling2:Inkling2MMProcessor",
         encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
         spec_drafts=(("dspark", "freetoken.models.inkling2.dspark:Inkling2DSparkDraft"),),
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp glm5-next GGUF (unsloth GLM-5.3-Flash-GGUF): the same model classes
     # with every tensor in its packed ggml type; a glm5v mmproj adds the vision tower
@@ -578,7 +606,6 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         # the MLA kv_b ships as two per-head tensors (attn_k_b transposed + attn_v_b), quantized in
         # dynamic quants (unsloth UD); the reader dequantizes and fuses them into the dense module
         unquantized_modules=("*.self_attn.kv_b_proj",),
-        validate_parallel="validate_gguf_parallel",
     ),
 }
 
@@ -620,9 +647,12 @@ def validate_parallel(
 ) -> bool:
     """Run the family's parallel validator for ``tp``; returns True when the family uses ShardSpec + split experts."""
     spec = get_model_spec(model_config.architectures[0])
+    if tp.size > 1 and spec.parse_config == "parse_gguf_config":
+        raise ValueError("GGUF checkpoints serve --tp 1 only: their ggml tensors are not split across GPUs")
     if spec.validate_parallel is None:
         return False
-    _load_attr(spec.module, spec.validate_parallel)(tp, model_config, model_path)
+    module, _, name = spec.validate_parallel.rpartition(":")
+    _load_attr(module or spec.module, name)(tp, model_config, model_path)
     return True
 
 

@@ -1,4 +1,4 @@
-from .config import parse_config
+from .config import parse_config, validate_parallel
 from .gguf import gguf_mm_config, iter_gguf_weights, parse_gguf_config, to_gguf
 from .model import (
     Qwen3_5ForCausalLM,
@@ -14,6 +14,7 @@ __all__ = [
     "Qwen3_5MoeForCausalLM",
     "Qwen3_5MoeForConditionalGeneration",
     "parse_config",
+    "validate_parallel",
     "iter_vision_weights",
     "iter_weights",
     "iter_weights_parallel",

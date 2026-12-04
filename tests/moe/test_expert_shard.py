@@ -281,7 +281,9 @@ def test_placement_rejects_what_cannot_be_served():
     from freetoken.moe.placement import plan_expert_placement
 
     with pytest.raises(ValueError, match="cannot split"):
-        plan_expert_placement(2048, [0, 0, 1], mode="numa", alignment=256)
+        plan_expert_placement(512, [0, 0, 1], mode="numa", alignment=256)
+    # 9 aligned steps over 8 GPUs (DeepSeek-V4.1's 2304-wide experts): the first GPU takes two
+    assert [g.width for g in plan_expert_placement(2304, [0] * 8, mode="rank", alignment=256).gpu] == [512] + [256] * 7
     with pytest.raises(ValueError, match="too few"):
         plan_expert_placement(2048, [0, 0], mode="rank", node_cores={0: [0, 1, 2]})
     p = plan_expert_placement(2048, [0, 1], mode="numa", alignment=256, node_cores=NODE_CORES)

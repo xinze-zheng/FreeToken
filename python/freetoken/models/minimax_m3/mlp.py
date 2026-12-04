@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from freetoken.layers import BaseOP, LinearReplicated, swigluoai_and_mul
+from freetoken.layers import BaseOP, LinearColParallelMerged, LinearRowParallel, swigluoai_and_mul
 from freetoken.utils import nvtx_annotate
 
 if TYPE_CHECKING:
@@ -34,12 +34,11 @@ class MiniMaxM3MLP(BaseOP):
         quant_config=None,
         prefix: str = "",
     ):
-        self.gate_up_proj = LinearReplicated(
-            hidden_size, 2 * intermediate_size, has_bias=False,
-            output_sizes=[intermediate_size, intermediate_size],
+        self.gate_up_proj = LinearColParallelMerged(
+            hidden_size, [intermediate_size, intermediate_size], has_bias=False,
             quant_config=quant_config, prefix=f"{prefix}.gate_up_proj",
         )
-        self.down_proj = LinearReplicated(
+        self.down_proj = LinearRowParallel(
             intermediate_size, hidden_size, has_bias=False,
             quant_config=quant_config, prefix=f"{prefix}.down_proj",
         )
@@ -47,12 +46,12 @@ class MiniMaxM3MLP(BaseOP):
         self._limit = limit
 
     @nvtx_annotate("MLP")
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
         gate_up = self.gate_up_proj.forward(x)
         del x
         y = swigluoai_and_mul(gate_up, alpha=self._alpha, limit=self._limit)
         del gate_up
-        return self.down_proj.forward(y)
+        return self.down_proj.forward(y, reduce=reduce)
 
 
 __all__ = ["MiniMaxM3MLP", "make_proj"]

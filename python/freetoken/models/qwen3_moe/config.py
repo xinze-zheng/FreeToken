@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.models.config import ModelConfig, RotaryConfig
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 
 def parse_config(hf_config: Any) -> ModelConfig:
@@ -51,4 +54,26 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["parse_config"]
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate Qwen3 MoE's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    n = tp.size
+    if n == 1:
+        return
+    from freetoken.distributed.plan import check_splits, quant_block_splits, validate_split_expert_checkpoint
+
+    c = model_config
+    nq, nkv, hd = c.num_qo_heads, c.num_kv_heads, c.head_dim
+    q, kv = nq * hd // n, max(1, nkv // n) * hd
+    layers = range(c.num_layers)
+    quantized = [("self_attn.qkv_proj", 0, layers, (q, kv)), ("self_attn.o_proj", 1, layers, (q,))]
+    check_splits("Qwen3 MoE", n, {
+        f"{nq} query heads": nq % n == 0,
+        f"{nkv} KV heads": nkv % n == 0 or n % nkv == 0,
+        f"a {c.vocab_size}-token vocab": c.vocab_size % n == 0,
+        **quant_block_splits(c, quantized),
+    })
+    if model_path is not None and c.is_moe:
+        validate_split_expert_checkpoint(model_path)
+
+
+__all__ = ["parse_config", "validate_parallel"]

@@ -29,9 +29,10 @@ from typing import TYPE_CHECKING
 import torch
 from freetoken.layers.quantization import QuantKind, without_online
 from freetoken.core import get_global_ctx
-from freetoken.layers import BaseOP, LinearReplicated, RMSNorm
+from freetoken.distributed import get_parallel
+from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, LinearRowParallel, RMSNorm
 from freetoken.layers.rotary import get_rope
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import div_even, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -109,7 +110,7 @@ class GlmMoeDsaAttention(BaseOP):
             if idx_types and idx_types[layer_id] == "full"
             else None
         )
-        self.num_heads = args.num_heads
+        self.num_heads = div_even(args.num_heads, get_parallel().tp.size)
         self.qk_nope_head_dim = args.qk_nope_head_dim
         self.qk_rope_head_dim = args.qk_rope_head_dim
         self.qk_head_dim = args.qk_head_dim
@@ -134,8 +135,8 @@ class GlmMoeDsaAttention(BaseOP):
             quant_config=config.quant, prefix=f"{prefix}.q_a_proj",
         )
         self.q_a_layernorm = RMSNorm(args.q_lora_rank, eps=args.norm_eps)
-        self.q_b_proj = LinearReplicated(
-            args.q_lora_rank, self.num_heads * self.qk_head_dim, has_bias=False,
+        self.q_b_proj = LinearColParallel(
+            args.q_lora_rank, args.num_heads * self.qk_head_dim, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.q_b_proj",
         )
         self.kv_a_proj_with_mqa = LinearReplicated(
@@ -144,15 +145,15 @@ class GlmMoeDsaAttention(BaseOP):
         )
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=args.norm_eps)
         # the MLA absorption reads kv_b_proj.weight as bmm operands, so only an unquantized scheme is served
-        self.kv_b_proj = LinearReplicated(
+        self.kv_b_proj = LinearColParallel(
             self.kv_lora_rank,
-            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+            args.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
             has_bias=False,
             quant_config=without_online(config.quant), prefix=f"{prefix}.kv_b_proj",
         )
         assert self.kv_b_proj.quant_method.kind is QuantKind.NONE, f"{prefix}.kv_b_proj: a quantized kv_b_proj needs a dequantized copy for the MLA absorption"
-        self.o_proj = LinearReplicated(
-            self.num_heads * self.v_head_dim, args.hidden_size, has_bias=False,
+        self.o_proj = LinearRowParallel(
+            args.num_heads * self.v_head_dim, args.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
         # Contiguous per-head kv_b split, cached on first forward (see _kv_b). Absorbing

@@ -28,11 +28,13 @@ from typing import List
 import torch
 from freetoken.attention.dsv41_sparse import PrefillSegment
 from freetoken.core import get_global_ctx
+from freetoken.distributed import AxisShard, get_parallel
 from freetoken.kernel.triton.dsv4.fp8_linear import GEMV_MAX_M, dequant_block_fp8, grouped_w8a16_gemv
-from freetoken.layers import BaseOP, LinearReplicated, RMSNorm
+from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, LinearRowParallel, RMSNorm
 from freetoken.layers.quantization import QuantKind
 from freetoken.layers.quantization.ggml_types import pad_rows, row_bytes
 from freetoken.layers.quantization.scheme import fp8_block_size, gguf_types
+from freetoken.utils import div_even
 
 from .args import DeepseekV41Args, LayerRole, Mode
 from .compressor import Compressor
@@ -46,20 +48,22 @@ WO_A_GGML_MAX_TOKENS = 192
 
 class DSV41Attention(BaseOP):
     def __init__(self, args: DeepseekV41Args, role: LayerRole, *, quant_config=None, prefix: str = ""):
+        tp = get_parallel().tp
+        self._tp = tp
         self.args = args
         self.role = role
         self.layer_id = role.layer_id
-        self.n_heads = args.n_heads
+        self.n_heads = div_even(args.n_heads, tp.size)
         self.head_dim = args.head_dim
         self.rope_dim = args.rope_head_dim
-        self.n_groups = args.o_groups
+        self.n_groups = div_even(args.o_groups, tp.size)
         self.o_lora_rank = args.o_lora_rank
         self.window = args.window_size
         self.softmax_scale = args.head_dim**-0.5
 
         self.wq_a = LinearReplicated(args.dim, args.q_lora_rank, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wq_a")
         self.q_norm = RMSNorm(args.q_lora_rank, args.norm_eps)
-        self.wq_b = LinearReplicated(args.q_lora_rank, args.n_heads * args.head_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wq_b")
+        self.wq_b = LinearColParallel(args.q_lora_rank, args.n_heads * args.head_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wq_b")
         self.wkv = LinearReplicated(args.dim, args.head_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wkv")
         self.kv_norm = RMSNorm(args.head_dim, args.norm_eps)
         # Block-diagonal over groups. The reference dequantizes it to bf16 and runs a grouped einsum
@@ -71,7 +75,7 @@ class DSV41Attention(BaseOP):
         # A quantized GGUF wo_a keeps its packed ggml rows the same way: a decode / verify step runs the groups as one batched ggml
         # mul_mat on q8_1 activations, as in llama.cpp; prefill dequantizes them for the einsum, the same values as main's bf16 copy
         self._wo_a_ggml = gguf_types(wo_a_scheme)[0] if wo_a_scheme is not None and wo_a_scheme.kind is QuantKind.GGUF else None
-        rows, cols = args.o_groups * args.o_lora_rank, args.n_heads * args.head_dim // args.o_groups
+        rows, cols = self.n_groups * args.o_lora_rank, args.n_heads * args.head_dim // args.o_groups
         if self._wo_a_block is not None:
             self.wo_a = torch.empty(rows, cols, dtype=torch.float8_e4m3fn)
             self.wo_a_scale = torch.empty(rows // self._wo_a_block, cols // self._wo_a_block, dtype=torch.float8_e8m0fnu)
@@ -79,8 +83,13 @@ class DSV41Attention(BaseOP):
             self.wo_a = torch.empty(rows, row_bytes(self._wo_a_ggml, cols), dtype=torch.uint8)
         else:
             self.wo_a = torch.empty(rows, cols, dtype=torch.bfloat16)
-        self.wo_b = LinearReplicated(args.o_groups * args.o_lora_rank, args.dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wo_b")
-        self.attn_sink = torch.empty(args.n_heads, dtype=torch.float32)
+        self.wo_b = LinearRowParallel(args.o_groups * args.o_lora_rank, args.dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wo_b")
+        self.attn_sink = torch.empty(self.n_heads, dtype=torch.float32)
+        if tp.size > 1:
+            self.register_shard("attn_sink", AxisShard(0), group=tp)
+            self.register_shard("wo_a", AxisShard(0), group=tp)
+            if self._wo_a_block is not None:
+                self.register_shard("wo_a_scale", AxisShard(0), group=tp)
 
         self.compressor = Compressor(args, self.layer_id, role.ratio, quant_config=quant_config, prefix=f"{prefix}.compressor") if role.mode is Mode.FULL else None
         self.indexer = Indexer(args, role, quant_config=quant_config, prefix=f"{prefix}.indexer") if role.has_indexer else None
@@ -155,7 +164,10 @@ class DSV41Attention(BaseOP):
             # a bf16 layer (no fp8 scheme) fed a quantized checkpoint dequantizes wo_a on the way in
             from .weight import dequant_fp8_block
 
-            state_dict[key] = dequant_fp8_block(state_dict[key], state_dict.pop(scale_key))
+            scale = state_dict.pop(scale_key)
+            if self._tp.size > 1:
+                scale = AxisShard(0).slice(scale, self._tp.rank, self._tp.size)
+            state_dict[key] = dequant_fp8_block(state_dict[key], scale)
         elif self._wo_a_block is not None and scale_key not in state_dict:
             # an FTW conversion made before wo_a kept its fp8 payload carries a dequantized bf16
             # tensor and no scale: say so instead of failing on the missing key

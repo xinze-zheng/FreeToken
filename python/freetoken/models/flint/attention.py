@@ -4,7 +4,7 @@ import torch
 
 from freetoken.attention import AttentionSpec
 from freetoken.core import get_global_ctx
-from freetoken.distributed import get_tp_info
+from freetoken.distributed import AxisShard, get_parallel
 from freetoken.layers import BaseOP, LinearOProj, LinearQKVMerged, RMSNorm
 from freetoken.layers.rotary import get_rope
 from freetoken.models.config import ModelConfig, SWAAttentionGroupConfig
@@ -15,8 +15,9 @@ class FlintAttention(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         self.layer_id = layer_id
         group = config.attention_group_for_layer(layer_id)
-        self.num_qo_heads = div_even(config.num_qo_heads, get_tp_info().size)
-        self.num_kv_heads = div_even(config.num_kv_heads, get_tp_info().size, allow_replicate=True)
+        tp = get_parallel().tp
+        self.num_qo_heads = div_even(config.num_qo_heads, tp.size)
+        self.num_kv_heads = div_even(config.num_kv_heads, tp.size, allow_replicate=True)
         self.head_dim = config.head_dim
         self.q_dim = self.num_qo_heads * self.head_dim
         self.kv_dim = self.num_kv_heads * self.head_dim
@@ -31,6 +32,8 @@ class FlintAttention(BaseOP):
         self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         self.softmax_offset = torch.empty(self.num_qo_heads, dtype=torch.float32)
+        if tp.size > 1:
+            self.register_shard("softmax_offset", AxisShard(0), group=tp)
         self.sliding_window = group.sliding_window if isinstance(group, SWAAttentionGroupConfig) else None
         rope = group.rotary_config
         self.rotary = get_rope(

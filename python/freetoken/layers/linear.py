@@ -15,12 +15,14 @@ def _register_linear_shards(
     layer: BaseOP,
     axis: int,
     group: ParallelGroup,
-    segments: tuple[tuple[int, bool], ...] | None = None,
+    segments: tuple[tuple[int, object], ...] | None = None,
+    spec: object | None = None,
 ) -> None:
     """Attach ShardSpecs for every sharded tensor created by ``layer.quant_method``."""
-    from freetoken.distributed.plan import AxisShard, SegmentedShard, ShardSpec
+    from freetoken.distributed.plan import AxisShard, OnceShard, SegmentedShard, ShardSpec
 
-    spec: ShardSpec = SegmentedShard(axis, segments) if segments is not None else AxisShard(axis)
+    if spec is None:
+        spec = SegmentedShard(axis, segments) if segments is not None else AxisShard(axis)
     kind = layer.quant_method.kind
 
     if kind in (QuantKind.NONE, QuantKind.DF11):
@@ -36,7 +38,7 @@ def _register_linear_shards(
                 )
             scale_spec: ShardSpec = SegmentedShard(axis, tuple((size // block, split) for size, split in segments))
         else:
-            scale_spec = AxisShard(axis)
+            scale_spec = spec
         layer.register_shard("weight_scale_inv", scale_spec, group=group)
     elif kind is QuantKind.MXFP8:
         layer.register_shard("weight", spec, group=group)
@@ -55,8 +57,8 @@ def _register_linear_shards(
             f"{getattr(layer, 'prefix', '') or type(layer).__name__}: tensor parallelism cannot shard {kind.value} linear weights"
         )
 
-    if axis == 0 and getattr(layer, "bias", None) is not None:
-        layer.register_shard("bias", spec, group=group)
+    if getattr(layer, "bias", None) is not None:
+        layer.register_shard("bias", spec if axis == 0 else OnceShard(), group=group)
 
 
 class _LinearTPImpl(BaseOP):
@@ -153,7 +155,10 @@ class LinearColParallelMerged(_LinearTPImpl):
 
 
 class LinearColParallel(_LinearTPImpl):
-    """Single column-parallel linear projection sharded evenly along output rows (axis 0)."""
+    """Single column-parallel linear projection sharded along output rows (axis 0).
+
+    When ``num_heads`` is given, shards by head (replicating one head per rank if ``num_heads < group.size``).
+    """
 
     def __init__(
         self,
@@ -161,19 +166,30 @@ class LinearColParallel(_LinearTPImpl):
         output_size: int,
         has_bias: bool,
         *,
+        num_heads: int | None = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
         group: ParallelGroup | None = None,
     ):
         group = group or get_parallel().tp
-        local_output_size = div_even(output_size, group.size)
+        if num_heads is not None:
+            if output_size % num_heads != 0:
+                raise ValueError(f"output_size {output_size} is not divisible by num_heads {num_heads}")
+            local_output_size = div_even(num_heads, group.size, allow_replicate=True) * (output_size // num_heads)
+        else:
+            local_output_size = div_even(output_size, group.size)
         self._group = group
         super().__init__(
             input_size, output_size, input_size, local_output_size, has_bias,
             quant_config=quant_config, prefix=prefix,
         )
         if group.size > 1:
-            _register_linear_shards(self, axis=0, group=group)
+            if num_heads is not None:
+                from freetoken.distributed.plan import HeadShard
+
+                _register_linear_shards(self, axis=0, group=group, spec=HeadShard(0, num_heads))
+            else:
+                _register_linear_shards(self, axis=0, group=group)
 
 
 class LinearQKVMerged(_LinearTPImpl):
@@ -185,6 +201,7 @@ class LinearQKVMerged(_LinearTPImpl):
         num_kv_heads: int,
         has_bias: bool,
         *,
+        q_mult: int = 1,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
         group: ParallelGroup | None = None,
@@ -194,15 +211,25 @@ class LinearQKVMerged(_LinearTPImpl):
         local_num_qo = div_even(num_qo_heads, group.size)
         local_num_kv = div_even(num_kv_heads, group.size, allow_replicate=True)
         full_isize = hidden_size
-        full_osize = (num_qo_heads + 2 * num_kv_heads) * head_dim
+        full_osize = (num_qo_heads * q_mult + 2 * num_kv_heads) * head_dim
         local_isize = hidden_size
-        local_osize = (local_num_qo + 2 * local_num_kv) * head_dim
+        local_osize = (local_num_qo * q_mult + 2 * local_num_kv) * head_dim
         self._group = group
         super().__init__(
             full_isize, full_osize, local_isize, local_osize, has_bias,
-            output_sizes=[local_num_qo * head_dim, local_num_kv * head_dim, local_num_kv * head_dim],
+            output_sizes=[local_num_qo * head_dim * q_mult, local_num_kv * head_dim, local_num_kv * head_dim],
             quant_config=quant_config, prefix=prefix,
         )
+        if group.size > 1:
+            from freetoken.distributed.plan import HeadShard
+
+            kv = (num_kv_heads * head_dim, HeadShard(0, num_kv_heads))
+            _register_linear_shards(
+                self,
+                axis=0,
+                group=group,
+                segments=((num_qo_heads * head_dim * q_mult, True), kv, kv),
+            )
 
 
 class LinearOProj(_LinearTPImpl):

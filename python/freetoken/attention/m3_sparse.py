@@ -166,10 +166,7 @@ class M3SparseAttnBackend(BaseAttnBackend):
         )
         self.config = config
         self.args = args
-        self.num_heads = config.num_qo_heads
-        self.num_kv_heads = config.num_kv_heads
         self.head_dim = config.head_dim
-        self.kv_attn_dim = self.num_kv_heads * self.head_dim
         self.block_size = args.block_size
         self.topk_blocks = args.topk_blocks
         self.sm_scale = config.attn_sm_scale or (config.head_dim**-0.5)

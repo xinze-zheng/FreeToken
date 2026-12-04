@@ -518,10 +518,11 @@ def _preadv_all(fd: int, dst: memoryview, offset: int, need: int) -> None:
 
 def read_range_into(buf: memoryview | mmap.mmap, path: str, *, file_offset: int, nbytes: int,
                     dest_offset: int = 0, workers: int = 8, chunk: int = _DEFAULT_CHUNK,
-                    drop_cache: bool = True) -> int:
+                    drop_cache: bool = True, direct: bool = True) -> int:
     """Chunked multi-threaded O_DIRECT read of ``path[file_offset : file_offset + nbytes]`` into ``buf`` at ``dest_offset``. Returns ``nbytes``.
 
     Byte-range counterpart of :func:`read_file_into`, for one tensor inside a shard. O_DIRECT needs the file offset AND the destination address block-aligned at the same time, which only holds when the two share their offset mod 4096 -- a safetensors data offset practically never lines up with the tensor's slot in the bank. Chunks that do line up DMA straight into ``buf``; the rest DMA into a page-aligned bounce (source window rounded out to whole blocks) and are copied into place, which also covers the unaligned head and tail.
+    ``direct=False`` reads through the page cache instead.
     """
     mv = (buf if isinstance(buf, memoryview) else memoryview(buf)).cast("B")
     if dest_offset + nbytes > len(mv):
@@ -534,7 +535,7 @@ def read_range_into(buf: memoryview | mmap.mmap, path: str, *, file_offset: int,
             os.close(fd0)
         except OSError:
             pass
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    fd = os.open(path, os.O_RDONLY | (os.O_DIRECT if direct else 0))
     scratch = threading.local()
 
     def rd(i: int) -> None:

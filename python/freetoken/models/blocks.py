@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     import torch
 
     from freetoken.core import Batch
+    from freetoken.distributed import ParallelGroup
     from freetoken.layers.quantization import QuantConfig
 
     from .config import ModelConfig
@@ -83,6 +84,7 @@ class GatedMLP(BaseOP):
         intermediate_size: int | None = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        group: ParallelGroup | None = None,
     ):
         intermediate_size = intermediate_size or config.intermediate_size
         self.gate_up_proj = LinearColParallelMerged(
@@ -91,6 +93,7 @@ class GatedMLP(BaseOP):
             has_bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.gate_up_proj",
+            group=group,
         )
 
         fn_map = {"silu": silu_and_mul, "gelu": gelu_and_mul, "gelu_tanh": gelu_tanh_and_mul}
@@ -104,15 +107,16 @@ class GatedMLP(BaseOP):
             has_bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.down_proj",
+            group=group,
         )
 
     @nvtx_annotate("MLP")
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
         gate_up = self.gate_up_proj.forward(x)
         del x
         y = self.act_fn(gate_up)
         del gate_up
-        return self.down_proj.forward(y)
+        return self.down_proj.forward(y, reduce=reduce)
 
 
 __all__ = ["BaseLLMModel", "GatedMLP"]

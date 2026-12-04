@@ -1,5 +1,5 @@
 from .attention import MuseGlimmerAttention
-from .config import VisionConfig, parse_config, parse_vision_config
+from .config import VisionConfig, parse_config, parse_vision_config, validate_parallel
 from .gguf import gguf_mm_config, iter_gguf_weights, iter_mmproj_weights, parse_gguf_config, to_gguf
 from .model import MuseGlimmerForCausalLM, MuseGlimmerForConditionalGeneration
 from .vision import MuseGlimmerVisionModel
@@ -13,6 +13,7 @@ __all__ = [
     "VisionConfig",
     "parse_config",
     "parse_vision_config",
+    "validate_parallel",
     "iter_vision_weights",
     "iter_weights",
     "gguf_mm_config",

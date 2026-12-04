@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.models.config import ModelConfig, RotaryConfig
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 
 def parse_config(hf_config: Any) -> ModelConfig:
@@ -45,4 +48,28 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["parse_config"]
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate Qwen3's geometry and quant block alignment under ``tp`` before GPU allocation."""
+    n = tp.size
+    if n == 1:
+        return
+    from freetoken.distributed.plan import check_splits, quant_block_splits
+
+    c = model_config
+    nq, nkv, hd, inter = c.num_qo_heads, c.num_kv_heads, c.head_dim, c.intermediate_size
+    q, kv, mlp = nq * hd // n, max(1, nkv // n) * hd, inter // n
+    layers = range(c.num_layers)
+    quantized = [
+        ("self_attn.qkv_proj", 0, layers, (q, kv)), ("self_attn.o_proj", 1, layers, (q,)),
+        ("mlp.gate_up_proj", 0, layers, (mlp,)), ("mlp.down_proj", 1, layers, (mlp,)),
+    ]
+    check_splits("Qwen3", n, {
+        f"{nq} query heads": nq % n == 0,
+        f"{nkv} KV heads": nkv % n == 0 or n % nkv == 0,
+        f"the {inter}-wide MLP": inter % n == 0,
+        f"a {c.vocab_size}-token vocab": c.vocab_size % n == 0,
+        **quant_block_splits(c, quantized),
+    })
+
+
+__all__ = ["parse_config", "validate_parallel"]

@@ -5,16 +5,12 @@ from typing import Iterator
 import safetensors
 import torch
 from freetoken.layers.quantization import QuantKind
-from freetoken.distributed import get_tp_info
+from freetoken.distributed import DistributedInfo
 from freetoken.models.loader import (
     MergeRule,
     iter_merged_tensors,
     iter_root_safetensor_files_from_index,
-    shard_tensor,
 )
-from freetoken.utils import cached_load_hf_config
-
-from .config import parse_config
 
 _MERGE_RULES = {
     ".q_proj": MergeRule(".qkv_proj", "q", ("q", "k", "v")),
@@ -39,170 +35,6 @@ def local_mxfp4_intermediate_range(
     return start, end, local_intermediate
 
 
-def _shard_dim(value: torch.Tensor, dim: int, start: int, end: int) -> torch.Tensor:
-    slices = [slice(None)] * value.ndim
-    slices[dim] = slice(start, end)
-    return value[tuple(slices)].clone()
-
-
-def _shard_dim_pad(
-    value: torch.Tensor,
-    dim: int,
-    start: int,
-    end: int,
-    target_size: int,
-) -> torch.Tensor:
-    shard = _shard_dim(value, dim, start, end)
-    pad_size = target_size - shard.shape[dim]
-    if pad_size <= 0:
-        return shard
-    pad_shape = list(shard.shape)
-    pad_shape[dim] = pad_size
-    return torch.cat([shard, shard.new_zeros(pad_shape)], dim=dim)
-
-
-def _attn_range(
-    *,
-    kind: str,
-    rank: int,
-    world_size: int,
-    num_q_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-) -> tuple[int, int]:
-    if kind == "q":
-        if num_q_heads % world_size != 0:
-            raise ValueError("GPT-OSS query heads must be divisible by TP size")
-        heads_per_rank = num_q_heads // world_size
-        head_idx = rank * heads_per_rank
-    else:
-        if world_size > num_kv_heads:
-            if world_size % num_kv_heads != 0:
-                raise ValueError("GPT-OSS TP size must divide or replicate KV heads")
-            heads_per_rank = 1
-            head_idx = rank * num_kv_heads // world_size
-        else:
-            if num_kv_heads % world_size != 0:
-                raise ValueError("GPT-OSS KV heads must be divisible by TP size")
-            heads_per_rank = num_kv_heads // world_size
-            head_idx = rank * heads_per_rank
-    return head_idx * head_dim, (head_idx + heads_per_rank) * head_dim
-
-
-def shard_gpt_oss_tensor(
-    name: str,
-    value: torch.Tensor,
-    *,
-    rank: int,
-    world_size: int,
-    num_q_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    intermediate_size: int,
-) -> torch.Tensor:
-    if name.endswith(".self_attn.sinks"):
-        start, end = _attn_range(
-            kind="q",
-            rank=rank,
-            world_size=world_size,
-            num_q_heads=num_q_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim=1,
-        )
-        return value[start:end].clone()
-
-    for suffix, kind in (
-        (".self_attn.q_proj.weight", "q"),
-        (".self_attn.q_proj.bias", "q"),
-        (".self_attn.k_proj.weight", "kv"),
-        (".self_attn.k_proj.bias", "kv"),
-        (".self_attn.v_proj.weight", "kv"),
-        (".self_attn.v_proj.bias", "kv"),
-    ):
-        if name.endswith(suffix):
-            start, end = _attn_range(
-                kind=kind,
-                rank=rank,
-                world_size=world_size,
-                num_q_heads=num_q_heads,
-                num_kv_heads=num_kv_heads,
-                head_dim=head_dim,
-            )
-            return _shard_dim(value, 0, start, end)
-
-    if name.endswith(".self_attn.o_proj.weight"):
-        start, end = _attn_range(
-            kind="q",
-            rank=rank,
-            world_size=world_size,
-            num_q_heads=num_q_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim=head_dim,
-        )
-        return _shard_dim(value, 1, start, end)
-    if name.endswith(".self_attn.o_proj.bias"):
-        return value.clone() if rank == 0 else torch.zeros_like(value)
-
-    if ".mlp.experts." in name:
-        tp_start, tp_end, local_intermediate = local_mxfp4_intermediate_range(
-            intermediate_size,
-            rank=rank,
-            world_size=world_size,
-        )
-        if name.endswith(".mlp.experts.gate_up_proj_blocks"):
-            return _shard_dim_pad(
-                value,
-                1,
-                2 * tp_start,
-                2 * tp_end,
-                2 * local_intermediate,
-            )
-        if name.endswith(".mlp.experts.gate_up_proj_scales"):
-            return _shard_dim_pad(
-                value,
-                1,
-                2 * tp_start,
-                2 * tp_end,
-                2 * local_intermediate,
-            )
-        if name.endswith(".mlp.experts.gate_up_proj_bias"):
-            return _shard_dim_pad(
-                value,
-                1,
-                2 * tp_start,
-                2 * tp_end,
-                2 * local_intermediate,
-            )
-        if name.endswith(".mlp.experts.down_proj_blocks"):
-            return _shard_dim_pad(
-                value,
-                2,
-                tp_start // 32,
-                tp_end // 32,
-                local_intermediate // 32,
-            )
-        if name.endswith(".mlp.experts.down_proj_scales"):
-            return _shard_dim_pad(
-                value,
-                value.ndim - 1,
-                tp_start // 32,
-                tp_end // 32,
-                local_intermediate // 32,
-            )
-        if name.endswith(".mlp.experts.down_proj_bias"):
-            return value.clone() if rank == 0 else torch.zeros_like(value)
-
-    if "embed_tokens" in name or "lm_head" in name:
-        return shard_tensor(
-            name,
-            value,
-            rank=rank,
-            world_size=world_size,
-            num_kv_heads=num_kv_heads,
-        )
-    return value.clone()
-
-
 def iter_weights(
     model_path: str,
     device: torch.device,
@@ -210,10 +42,7 @@ def iter_weights(
     include_moe_experts: bool,
     include_non_moe: bool,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    config = parse_config(cached_load_hf_config(model_path))
-    tp_info = get_tp_info()
-
-    def sharded_tensors() -> Iterator[tuple[str, torch.Tensor]]:
+    def tensors() -> Iterator[tuple[str, torch.Tensor]]:
         for file in iter_root_safetensor_files_from_index(model_path):
             with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
                 for raw_name in f.keys():
@@ -222,20 +51,10 @@ def iter_weights(
                         continue
                     if not is_expert and not include_non_moe:
                         continue
-                    raw = f.get_tensor(raw_name)
-                    yield raw_name, shard_gpt_oss_tensor(
-                        raw_name,
-                        raw,
-                        rank=tp_info.rank,
-                        world_size=tp_info.size,
-                        num_q_heads=config.num_qo_heads,
-                        num_kv_heads=config.num_kv_heads,
-                        head_dim=config.head_dim,
-                        intermediate_size=config.moe_intermediate_size,
-                    )
+                    yield raw_name, f.get_tensor(raw_name)
 
     yield from iter_merged_tensors(
-        sharded_tensors(),
+        tensors(),
         _MERGE_RULES,
         model_name="gpt_oss",
     )
@@ -295,8 +114,7 @@ def iter_expert_pieces(model_path: str, config, kind: QuantKind, *, layers=None,
         return None
     if config.moe_weight_format != "mxfp4":
         raise ValueError("GPT-OSS offload requires MXFP4 expert weights")
-    tp_info = get_tp_info()
-    slices = _source_slices(config, tp_info)
+    slices = _source_slices(config, DistributedInfo(rank=0, size=1))
     num_layers, num_experts = config.num_layers, config.num_experts
     keep = None if layers is None else set(layers)
 
@@ -332,8 +150,6 @@ def iter_expert_pieces(model_path: str, config, kind: QuantKind, *, layers=None,
         for name, tensor in _tensors():
             layer_id, source = _expert_layer_and_name(name)
             role = slices[source][0]
-            if role == "down_bias" and tp_info.rank != 0:
-                tensor = torch.zeros_like(tensor)  # the TP reduction adds the bias once, on rank 0
             piece = pending.setdefault(layer_id, {})
             piece[role] = tensor
             if len(piece) == len(_EXPERT_SOURCES):
@@ -349,5 +165,4 @@ __all__ = [
     "iter_weights",
     "iter_expert_pieces",
     "local_mxfp4_intermediate_range",
-    "shard_gpt_oss_tensor",
 ]

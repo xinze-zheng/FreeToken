@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.models.config import (
     FullAttentionGroupConfig,
@@ -37,6 +37,9 @@ from freetoken.models.config import (
 from freetoken.utils import init_logger
 
 from .args import load_args
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 logger = init_logger(__name__)
 
@@ -225,4 +228,41 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["IMAGE_END_ID", "IMAGE_START_ID", "VisionConfig", "parse_config", "parse_vision_config"]
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate MiniMax-M3's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    n = tp.size
+    if n == 1:
+        return
+    from freetoken.distributed.plan import check_splits, quant_block_splits, validate_split_expert_checkpoint
+
+    c, a = model_config, model_config.m3_args
+    nq, nkv, hd = a.num_heads, a.num_kv_heads, a.head_dim
+    dense, shared = a.dense_intermediate_size, a.shared_intermediate_size * max(1, c.n_shared_experts)
+    layers = range(c.num_layers)
+    moe = [layer for layer in layers if layer in a.moe_layer_ids]
+    splits = {
+        f"{nq} query heads": nq % n == 0,
+        f"{nkv} KV heads": nkv % n == 0 or n % nkv == 0,
+        f"{a.num_index_heads} index heads, one per KV head": a.num_index_heads in (0, nkv),
+        f"the {dense}-wide dense MLPs": dense % n == 0,
+        f"the {shared}-wide shared expert": shared % n == 0,
+        f"a {c.vocab_size}-token vocab": c.vocab_size % n == 0,
+    }
+    kv_rows = max(nkv // n, 1) * hd
+    quantized = [
+        ("self_attn.qkv_proj", 0, layers, (nq * hd // n, kv_rows)),
+        ("self_attn.o_proj", 1, layers, (nq * hd // n,)),
+        ("mlp.gate_up_proj", 0, [layer for layer in layers if layer not in moe], (dense // n,)),
+        ("mlp.down_proj", 1, [layer for layer in layers if layer not in moe], (dense // n,)),
+        ("block_sparse_moe.shared_experts.gate_up_proj", 0, moe, (shared // n,)),
+        ("block_sparse_moe.shared_experts.down_proj", 1, moe, (shared // n,)),
+    ]
+    if a.num_index_heads:
+        sparse = [layer for layer in layers if a.is_sparse_layer(layer)]
+        quantized.append(("self_attn.index_qk_proj", 0, sparse, (max(a.num_index_heads // n, 1) * a.index_dim,)))
+    check_splits("MiniMax-M3", n, {**splits, **quant_block_splits(c, quantized)})
+    if model_path is not None:
+        validate_split_expert_checkpoint(model_path)
+
+
+__all__ = ["IMAGE_END_ID", "IMAGE_START_ID", "VisionConfig", "parse_config", "parse_vision_config", "validate_parallel"]

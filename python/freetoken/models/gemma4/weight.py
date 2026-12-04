@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import re
 from typing import Iterator
 
@@ -85,30 +86,29 @@ def _nvfp4_dense_parts(reader: ShardReader, raw_base: str):
 
 def _emit_nvfp4_dense_mlp(reader: ShardReader, base: str, raw_base: str, buf: dict):
     """(key, tensor) pairs for an NVFP4 dense MLP projection: down_proj standalone;
-    gate_proj/up_proj merged output-wise into gate_up_proj (each keeps its own scales, so the
-    fused weight is exact). Returns [] while a gate/up merge is still buffered."""
+    gate_proj/up_proj merged output-wise into gate_up_proj in ``_MERGE_RULES``' order (each keeps
+    its own scales, so the fused weight is exact). Returns [] while a gate/up merge is still buffered."""
     w, s, g, a = _nvfp4_dense_parts(reader, raw_base)
     if base.endswith(".down_proj"):
         out = [(base + ".weight", w), (base + ".weight_scale", s), (base + ".weight_global", g)]
         return out + ([(base + ".input_scale", a)] if a is not None else [])
-    is_gate = base.endswith(".gate_proj")
-    prefix = base[: -len(".gate_proj")] if is_gate else base[: -len(".up_proj")]
+    prefix, _, leaf = base.rpartition(".")
+    rule = _MERGE_RULES[f".{leaf}"]
     slots = buf.setdefault(prefix, {})
-    slots["gate" if is_gate else "up"] = (w, s, g, a)
-    if "gate" not in slots or "up" not in slots:
+    slots[rule.slot] = (w, s, g, a)
+    if not all(slot in slots for slot in rule.slots):
         return []
-    gw, gs, gg, ga = slots["gate"]
-    uw, us, ug, ua = slots["up"]
     del buf[prefix]
-    pre = prefix + ".gate_up_proj"
+    weights, scales, globals_, inputs = zip(*(slots[slot] for slot in rule.slots))
+    pre = prefix + rule.fused_suffix
     out = [
-        (pre + ".weight", torch.cat([gw, uw], dim=0)),
-        (pre + ".weight_scale", torch.cat([gs, us], dim=0)),
-        (pre + ".weight_global", torch.cat([gg, ug], dim=0)),
+        (pre + ".weight", torch.cat(weights, dim=0)),
+        (pre + ".weight_scale", torch.cat(scales, dim=0)),
+        (pre + ".weight_global", torch.cat(globals_, dim=0)),
     ]
-    if ga is not None and ua is not None:
+    if all(x is not None for x in inputs):
         # both parts read the same activation; the larger range covers both
-        out.append((pre + ".input_scale", torch.maximum(ga, ua)))
+        out.append((pre + ".input_scale", functools.reduce(torch.maximum, inputs)))
     return out
 
 
@@ -174,8 +174,6 @@ def iter_weights(
 
     config = parse_config(cached_load_hf_config(model_path))
     tp_info = get_tp_info()
-    if tp_info.size > 1:
-        raise NotImplementedError("Gemma 4 weight loading currently supports TP=1 only")
 
     k_eq_v_layers = {
         layer_id
@@ -299,9 +297,6 @@ def iter_weights_parallel(
         "gemma4 parallel reader is experts-only (used by the expert piece reader)"
     )
     from freetoken.models.weight import iter_expert_tensors_parallel
-
-    if get_tp_info().size > 1:
-        raise NotImplementedError("Gemma 4 weight loading currently supports TP=1 only")
 
     def _expert_name(raw_name: str) -> str | None:
         if raw_name.startswith("model.language_model.") or raw_name.startswith("language_model."):

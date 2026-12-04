@@ -3,11 +3,10 @@ from __future__ import annotations
 import torch
 
 from freetoken.core import get_global_ctx
-from freetoken.distributed import get_tp_info
 from freetoken.layers import (
     BaseOP,
     LinearColParallelMerged,
-    LinearReplicated,
+    LinearRowParallel,
     OPList,
     ParallelLMHead,
     RMSNorm,
@@ -29,7 +28,7 @@ class RicursiveMLP(BaseOP):
             config.hidden_size, [config.intermediate_size, config.intermediate_size],
             has_bias=False, quant_config=config.quant, prefix=f"{prefix}.gate_up_proj",
         )
-        self.down_proj = LinearReplicated(
+        self.down_proj = LinearRowParallel(
             config.intermediate_size, config.hidden_size,
             has_bias=False, quant_config=config.quant, prefix=f"{prefix}.down_proj",
         )
@@ -87,8 +86,6 @@ class RicursiveModel(BaseOP):
 
 class RicursiveForCausalLM(BaseLLMModel):
     def __init__(self, config: ModelConfig):
-        if get_tp_info().size > 1:
-            raise NotImplementedError("Ricursive supports TP=1 only")
         self.model = RicursiveModel(config)
         self.lm_head = ParallelLMHead(
             config.vocab_size, config.hidden_size,
