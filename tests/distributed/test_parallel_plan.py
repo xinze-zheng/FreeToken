@@ -12,6 +12,8 @@ from freetoken.distributed import (
     SINGLE_GROUP,
     AxisShard,
     DistributedImpl,
+    HeadShard,
+    OnceShard,
     ParallelGroup,
     SegmentedShard,
     collect_shard_specs,
@@ -23,6 +25,8 @@ from freetoken.layers import (
     BaseOP,
     LinearColParallel,
     LinearColParallelMerged,
+    LinearOProj,
+    LinearQKVMerged,
     LinearRowParallel,
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -348,10 +352,20 @@ def test_glm5_next_multimodal_meta_model_specs_keep_vision_replicated():
 
 
 def test_register_validate_parallel_legacy_and_validators(tmp_path):
+    from freetoken.models.register import _MODEL_REGISTRY
+
     tp2 = ParallelGroup(0, 2)
-    # Legacy families without validate_parallel return False so their own weight.py TP path runs unchanged.
-    legacy_cfg = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
-    assert validate_parallel(legacy_cfg, tp2) is False
+    # Every non-GGUF architecture opts into validate_parallel; every GGUF architecture refuses tp > 1 in one place.
+    for arch, spec in _MODEL_REGISTRY.items():
+        if spec.parse_config == "parse_gguf_config":
+            with pytest.raises(ValueError, match="GGUF"):
+                validate_parallel(SimpleNamespace(architectures=[arch]), tp2)
+        else:
+            assert spec.validate_parallel is not None, f"{arch} missing validate_parallel"
+
+    # Inkling 2 refuses tp > 1 cleanly before GPU allocation.
+    with pytest.raises(ValueError, match="Inkling 2"):
+        validate_parallel(SimpleNamespace(architectures=["Inkling2LoopForConditionalGeneration"]), tp2)
 
     # GGUF GLM-5.3 refuses tp > 1 early.
     gguf_cfg = SimpleNamespace(architectures=["Glm5NextGGUFForCausalLM"], moe_enabled=True, moe_intermediate_size=128)
@@ -375,3 +389,59 @@ def test_register_validate_parallel_legacy_and_validators(tmp_path):
     )
     with pytest.raises(ValueError, match="bf16 dense weights"):
         validate_parallel(glm_cfg, tp2, model_path=str(ckpt))
+
+
+def test_once_shard_head_shard_and_row_parallel_bias_parity():
+    t = torch.arange(16, dtype=torch.float32).view(4, 4)
+    assert torch.equal(OnceShard().slice(t, 0, 2), t)
+    assert torch.equal(OnceShard().slice(t, 1, 2), torch.zeros_like(t))
+
+    # HeadShard: 2 KV heads split at tp=2, replicated at tp=4
+    kv = torch.arange(24, dtype=torch.float32).view(4, 6)  # 2 heads x 2 rows/head
+    assert torch.equal(HeadShard(0, 2).slice(kv, 0, 2), kv[:2])
+    assert torch.equal(HeadShard(0, 2).slice(kv, 1, 2), kv[2:])
+    assert torch.equal(HeadShard(0, 2).slice(kv, 0, 4), kv[:2])
+    assert torch.equal(HeadShard(0, 2).slice(kv, 1, 4), kv[:2])
+    assert torch.equal(HeadShard(0, 2).slice(kv, 2, 4), kv[2:])
+    assert torch.equal(HeadShard(0, 2).slice(kv, 3, 4), kv[2:])
+
+    # Row-parallel bias (e.g. gpt-oss o_proj.bias) is added once across ranks after all_reduce
+    g = torch.Generator().manual_seed(17)
+    x = torch.randn(3, 16, generator=g)
+    w = torch.randn(8, 16, generator=g)
+    b = torch.randn(8, generator=g)
+    with parallel_state(tp=SINGLE_GROUP):
+        ref = LinearOProj(16, 8, has_bias=True)
+    ref.load_state_dict({"weight": w.clone(), "bias": b.clone()})
+    y_ref = ref.forward(x)
+
+    partials = []
+    for rank in range(2):
+        with parallel_state(tp=ParallelGroup(rank, 2)):
+            layer = LinearRowParallel(16, 8, has_bias=True)
+        sharded = dict(shard_weights(layer, [("weight", w), ("bias", b)]))
+        layer.load_state_dict(sharded)
+        partials.append(layer.forward(x.chunk(2, dim=-1)[rank], reduce=False))
+    torch.testing.assert_close(partials[0] + partials[1], y_ref, rtol=1e-5, atol=1e-5)
+
+    # LinearColParallel with num_heads replicates KV heads when num_heads < tp.size
+    for rank in range(4):
+        with parallel_state(tp=ParallelGroup(rank, 4)):
+            v_proj = LinearColParallel(6, 4, has_bias=False, num_heads=2)
+        sharded = dict(shard_weights(v_proj, [("weight", kv)]))
+        want = kv[:2] if rank < 2 else kv[2:]
+        assert torch.equal(sharded["weight"], want)
+
+    # LinearQKVMerged registers SegmentedShard with HeadShard for K/V and supports q_mult=2
+    w_q = torch.arange(1, 9, dtype=torch.float32).view(8, 1).expand(8, 4).clone()
+    w_k = torch.arange(101, 105, dtype=torch.float32).view(4, 1).expand(4, 4).clone()
+    w_v = torch.arange(201, 205, dtype=torch.float32).view(4, 1).expand(4, 4).clone()
+    full_qkv = torch.cat([w_q, w_k, w_v], dim=0)
+    for rank in range(4):
+        with parallel_state(tp=ParallelGroup(rank, 4)):
+            qkv = LinearQKVMerged(4, head_dim=2, num_qo_heads=4, num_kv_heads=2, has_bias=False)
+        sharded = dict(shard_weights(qkv, [("weight", full_qkv)]))
+        want_k = w_k[:2] if rank < 2 else w_k[2:]
+        want_v = w_v[:2] if rank < 2 else w_v[2:]
+        want = torch.cat([w_q.chunk(4)[rank], want_k, want_v], dim=0)
+        assert torch.equal(sharded["weight"], want)
