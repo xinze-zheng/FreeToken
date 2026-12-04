@@ -150,8 +150,6 @@ def iter_expert_pieces(model_path: str, config, kind: QuantKind, *, layers=None,
         for name, tensor in _tensors():
             layer_id, source = _expert_layer_and_name(name)
             role = slices[source][0]
-            if role == "down_bias" and tp_info.rank != 0:
-                tensor = torch.zeros_like(tensor)  # the TP reduction adds the bias once, on rank 0
             piece = pending.setdefault(layer_id, {})
             piece[role] = tensor
             if len(piece) == len(_EXPERT_SOURCES):
@@ -167,5 +165,4 @@ __all__ = [
     "iter_weights",
     "iter_expert_pieces",
     "local_mxfp4_intermediate_range",
-    "shard_gpt_oss_tensor",
 ]
