@@ -40,7 +40,11 @@ from .dsv4_compress import CompressorBackendMixin
 from .dsv4_indexer import IndexerBackendMixin
 
 if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
     from freetoken.models import ModelConfig
+
+_CONTEXT_PREFILL_BYTES = 256 << 20
+INDEXER_PREFILL_TILE = 1 << 25
 
 
 @dataclass
@@ -144,7 +148,11 @@ class DSV4CaptureData:
 
 
 class DSV4SparseAttnBackend(BaseAttnBackend, CompressorBackendMixin, IndexerBackendMixin):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, context: ParallelGroup | None = None):
+        rows = get_global_ctx().kv_cache.row_split
+        if rows != (context.info if context is not None else None):
+            raise ValueError(f"the KV pool splits its rows over {rows}, the attention over {context}")
+        self.context = context
         self.config = config
         self.device = get_global_ctx().kv_cache.device
         self.window_size = config.dsv4_args.window_size
@@ -247,10 +255,20 @@ class DSV4SparseAttnBackend(BaseAttnBackend, CompressorBackendMixin, IndexerBack
     def store_window(self, kv: torch.Tensor, layer_id: int, window_slots: torch.Tensor) -> None:
         self.pool.store_window(kv, layer_id, window_slots)
 
+    def begin_context_query(self, q: torch.Tensor):
+        """Start a decode step's query all-gather when the rows split by context, so it overlaps the
+        compressor and indexer work before ``attend`` waits on it; None otherwise."""
+        if self.context is None:
+            return None
+        from .context_parallel import begin_context_query
+
+        return begin_context_query(q, self.context)
+
     def attend(
         self, q: torch.Tensor, layer_id: int, topk_idxs: torch.Tensor, n_window: int,
         attn_sink: torch.Tensor, softmax_scale: float,
         cmp_counts: torch.Tensor | None = None, has_compression: bool = True,
+        query_exchange=None,
     ) -> torch.Tensor:
         """Paged sparse MLA attention over ``[window | compressed]`` global slots.
 
@@ -263,10 +281,102 @@ class DSV4SparseAttnBackend(BaseAttnBackend, CompressorBackendMixin, IndexerBack
         # ratio-0 layers have no compressed pool; the kernel never reads it there (n_window ==
         # topk), so alias the window pool to keep the two-pool shape assert happy.
         cmp = pool.cmp_pool[layer_id] if has_compression else pool.window_pool[layer_id]
+        if self.context is not None:
+            return self._attend_context(
+                q, pool.window_pool[layer_id], cmp, attn_sink, topk_idxs.int(), n_window, softmax_scale,
+                cmp_counts, query_exchange,
+            )
         return sparse_attn_paged(
             q, pool.window_pool[layer_id], cmp, attn_sink,
             topk_idxs.int(), n_window, softmax_scale, cmp_counts=cmp_counts,
         )
+
+    def _attend_context(self, q, window, cmp, sink, idx, n_window, scale, counts, query_exchange):
+        from .context_parallel import attend_context_parallel, attend_gathered, exchanged_bytes, prefill_row_gather
+
+        b, m, local_h, d = q.shape
+        if m == 1:  # decode (and a one-token prefill): the graph-safe workspace path
+            return attend_context_parallel(
+                q, window, cmp, sink, idx, n_window, scale, self.context, counts,
+                is_decode=True, query_exchange=query_exchange,
+            )
+        heads = local_h * self.context.size
+        plan = prefill_row_gather(
+            self.context, (window, cmp), (idx[..., :n_window], idx[..., n_window:]),
+            exchanged_bytes(b * m, heads, d, q.element_size()),
+        )
+        if plan is not None:
+            return attend_gathered(q, window, cmp, sink, idx, n_window, scale, self.context, counts, plan)
+        per_query = b * (heads * (d * q.element_size() + 3 * (d + 1) * 4) + 2 * idx.shape[-1] * 4)
+        step = max(1, _CONTEXT_PREFILL_BYTES // per_query)
+        out = q.new_empty(b, m, local_h, d)
+        for s0 in range(0, m, step):
+            s1 = min(m, s0 + step)
+            out[:, s0:s1] = attend_context_parallel(
+                q[:, s0:s1], window, cmp, sink, idx[:, s0:s1], n_window, scale, self.context,
+                None if counts is None else counts[:, s0:s1],
+            )
+        return out
+
+    # ----- Lightning-Indexer selection --------------------------------------------------
+    def indexer_prefill(
+        self, q: torch.Tensor, weights: torch.Tensor, *, ti: int, layer_id: int, start_pos: int,
+        ratio: int, topk: int, offset: int,
+    ) -> torch.Tensor:
+        """Causal top-k blocks ``[bsz, seqlen, k]`` of a prefill/extend range."""
+        bsz, seqlen, heads, dim = q.shape
+        n_blocks = (start_pos + seqlen) // ratio
+        if self.context is None:
+            keys = self.indexer_keys(ti, n_blocks, ratio, layer_id, bsz)
+        else:
+            from freetoken.kernel.triton.dsv4.pack import unpack_rows
+            from .context_parallel import GATHER_BUDGET, gather_rows, prefill_row_gather
+
+            pool = self.compress_pool(layer_id, "idx")
+            rows = self.compress_rows_of(ti, torch.arange(0, n_blocks * ratio, ratio, device=self.device), ratio)
+            plan = prefill_row_gather(self.context, (pool,), (rows,), GATHER_BUDGET)
+            if plan is None:
+                from .indexer_context_parallel import select_context_indexer
+
+                live = ((start_pos + torch.arange(1, seqlen + 1, device=q.device)) // ratio).repeat(bsz)
+                snap = self.pool.full_loc_map[ti].unsqueeze(0).expand(bsz * seqlen, -1)
+                picks = select_context_indexer(
+                    q.reshape(-1, heads, dim), weights.reshape(-1, heads), pool, snap, live,
+                    n_blocks, ratio, self.pool.P, topk, offset, self.context, is_decode=False,
+                    fmt=self.pool.idx_fmt,
+                )
+                return picks.view(bsz, seqlen, -1)
+            gathered = gather_rows(self.context, (pool,), plan)
+            keys = unpack_rows(gathered, self.pool.idx_fmt, self.pool.index_head_dim, plan.candidates[0])
+            keys = keys.unsqueeze(0).expand(bsz, -1, -1)
+        step = max(1, INDEXER_PREFILL_TILE // max(1, bsz * keys.shape[1]))
+        picks = []
+        for s0 in range(0, max(seqlen, 1), step):
+            s1 = min(seqlen, s0 + step)
+            scores = self.indexer_prefill_logits(q[:, s0:s1], keys, weights[:, s0:s1])
+            picks.append(self.indexer_select_prefill(
+                scores, start_pos=start_pos + s0, seqlen=s1 - s0, ratio=ratio, topk=topk, offset=offset,
+            ))
+            del scores
+        return picks[0] if len(picks) == 1 else torch.cat(picks, dim=1)
+
+    def indexer_decode(
+        self, q: torch.Tensor, weights: torch.Tensor, valid: torch.Tensor, n_stage: int, ratio: int,
+        layer_id: int, *, topk: int, offset: int,
+    ) -> torch.Tensor:
+        """Top-k blocks ``[B, 1, k]`` of a decode step, off the decode snapshot."""
+        if self.context is None:
+            scores = self.indexer_decode_scores(q, weights, valid, n_stage, ratio, layer_id)
+            return self.indexer_select_decode(
+                scores.view(q.shape[0], 1, n_stage), valid=valid, topk=topk, offset=offset,
+            )
+        from .indexer_context_parallel import select_context_indexer
+
+        picks = select_context_indexer(
+            q, weights, self.compress_pool(layer_id, "idx"), self.snapshot(), valid, n_stage, ratio,
+            self.pool.P, topk, offset, self.context, is_decode=True, fmt=self.pool.idx_fmt,
+        )
+        return picks.unsqueeze(1)
 
     # ----- internals --------------------------------------------------------------------
     def _table_rows(self, batch: Batch) -> torch.Tensor:

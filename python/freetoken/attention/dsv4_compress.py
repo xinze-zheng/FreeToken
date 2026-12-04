@@ -80,14 +80,25 @@ class CompressorBackendMixin:
         keeps co-tenant decode rows from contaminating each other's carry."""
         return torch.div(window_slots, self.window_size, rounding_mode="floor") * ring_size
 
+    def gather_features(self, local: torch.Tensor, width: int) -> torch.Tensor:
+        """Whole rows from every rank's slice ``local``: its last dim is ``width`` features of each
+        ``head_dim`` segment (``CompressStateRing.feature``). An all-gather over the DCP ParallelGroup."""
+        size = self.context.size
+        gathered = local.new_empty((size * local.shape[0], *local.shape[1:]))
+        self.context.all_gather_into(gathered, local.contiguous())
+        return gathered.view(size, *local.shape[:-1], -1, width).movedim(0, -2).flatten(-3)
+
     def read_carry(
         self, layer_id: int, tier: str, window_slot: int, ring_size: int
     ) -> torch.Tensor:
         """The ``[ring_size, 2 * item]`` carry block at ``window_slot``'s page -- kv half then
-        score half. Used to resume a prefix by value on a radix hit."""
+        score half, whole rows also when the ring splits by feature. Used to resume a prefix by
+        value on a radix hit."""
         ring = self.compress_state_ring(layer_id, tier)
         assert ring is not None
-        return ring.get(self.carry_state_loc(window_slot, ring_size))
+        block = ring.get(self.carry_state_loc(window_slot, ring_size))
+        width = ring.feature[1]
+        return block if width == ring.head_dim else self.gather_features(block, width)
 
     def write_carry(
         self, layer_id: int, tier: str, window_slot: int, ring_size: int, kv_score: torch.Tensor
@@ -98,7 +109,7 @@ class CompressorBackendMixin:
         state_loc = self.carry_state_loc(window_slot, ring_size)
         ring.set(state_loc, kv_score)
         if self._RING_CHECK:
-            assert torch.equal(ring.get(state_loc), kv_score), (
+            assert torch.equal(ring.get(state_loc), ring.local(kv_score)), (
                 f"ring read-back != written block (layer={layer_id} tier={tier} "
                 f"window_slot={window_slot})"
             )

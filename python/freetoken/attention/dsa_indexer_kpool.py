@@ -38,12 +38,25 @@ from .dsa import DSAAttnBackend, DSAMetadata, KpoolPlan
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
+    from freetoken.distributed import ParallelGroup
     from freetoken.models import ModelConfig
+
+_CONTEXT_PREFILL_BYTES = 256 << 20
 
 
 class Glm5NextDSABackend(DSAAttnBackend):
-    def __init__(self, config: "ModelConfig") -> None:
+    def __init__(self, config: "ModelConfig", context: "ParallelGroup | None" = None) -> None:
         super().__init__(config)
+        rows = getattr(self.kvcache, "row_split", None)
+        if rows != (context.info if context is not None else None):
+            raise ValueError(f"the KV pool splits its latent rows over {rows}, the attention over {context}")
+        self.context = context
+        if context is not None:
+            if self.latent_dim != self.kv_lora_rank:
+                raise ValueError("context-parallel MLA needs the NoPE latent (no rope half in the row)")
+            self._no_sink = torch.full(
+                (config.glm5_args.num_heads,), -float("inf"), device=self.device, dtype=torch.float32
+            )
         self._slots_buf: torch.Tensor | None = None  # static graph buffer for ring_slots
         if self.dsa_enabled:
             from freetoken.kvcache.dsa_pool import KpoolDSAKVCache
@@ -52,6 +65,39 @@ class Glm5NextDSABackend(DSAAttnBackend):
                 "glm5_next kpool indexer needs the KpoolDSAKVCache (tail rings); "
                 f"the pool factory built {type(self.kvcache).__name__}"
             )
+
+    def _attend(self, q_cat, layer_id, sel, cnt, out=None):
+        if self.context is None:
+            return super()._attend(q_cat, layer_id, sel, cnt, out=out)
+        from .context_parallel import attend_context_parallel, exchanged_bytes, gather_rows, prefill_row_gather
+
+        rows = self.kvcache.latent_rows(layer_id)
+        b, m, local_h, d = q_cat.shape
+        if m > 1:
+            exchanged = exchanged_bytes(b * m, local_h * self.context.size, d, q_cat.element_size())
+            plan = prefill_row_gather(self.context, (rows,), (sel,), exchanged)
+            if plan is not None:
+                gathered = gather_rows(self.context, (rows,), plan)
+                return super()._attend(q_cat, layer_id, plan.candidates[0], cnt, out=out, rows=gathered)
+        sel, cnt = sel.expand(b, m, sel.shape[-1]), cnt.expand(b, m)
+
+        def attend(q, sel, cnt, is_decode=False):
+            return attend_context_parallel(
+                q, rows[:0], rows, self._no_sink, sel, 0, self.sm_scale, self.context, cnt, is_decode=is_decode
+            )
+
+        if m == 1:
+            o = attend(q_cat, sel, cnt, is_decode=True)
+            return o if out is None else out.copy_(o)
+        if out is None:
+            out = q_cat.new_empty(b, m, local_h, self.kv_lora_rank)
+        heads = local_h * self.context.size
+        per_query = b * (heads * (d * q_cat.element_size() + 3 * (d + 1) * 4) + 2 * sel.shape[-1] * 4)
+        step = max(1, _CONTEXT_PREFILL_BYTES // per_query)
+        for s0 in range(0, m, step):
+            s1 = min(m, s0 + step)
+            out[:, s0:s1] = attend(q_cat[:, s0:s1], sel[:, s0:s1], cnt[:, s0:s1])
+        return out
 
     # ----- CUDA-graph decode staging ------------------------------------------------------
     # The tail rings are keyed by Req.table_idx; a captured decode step must read it

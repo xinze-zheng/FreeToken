@@ -149,9 +149,20 @@ def _sparse_attn_paged_splitk_kernel(
     BLOCK_T: tl.constexpr,
     HAS_COUNTS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
+    IS_PACKED: tl.constexpr = True,
+    win_cnt_ptr=None,
+    HAS_WINDOW_COUNTS: tl.constexpr = False,
+    sink_ptr=None,
+    PACKED_HEAD_GROUPS: tl.constexpr = 0,
 ):
     """Stage 1: each program reduces one BLOCK_T-aligned slice of the candidate list and writes
-    its normalized partial output + log-sum-exp. The split axis is folded into program_id(0)."""
+    its normalized partial output + log-sum-exp. The split axis is folded into program_id(0).
+
+    Context parallelism (``kernel/triton/context_parallel.py``) adds three options:
+    ``IS_PACKED=False`` reads bf16/fp16 latent rows (GLM-5.3) with ``ROW_BYTES`` as element stride,
+    ``win_cnt_ptr`` gives each query its own window length (a rank's share of the window), and
+    ``PACKED_HEAD_GROUPS`` (one split only) folds the sink in and writes fp32 ``(O, LSE)`` records of
+    ``D + 1`` values into ``mid_o_ptr``, grouped by the rank that owns each query head."""
     pid_ms = tl.program_id(0)
     pid_m = pid_ms // NUM_SPLITS
     split_id = pid_ms % NUM_SPLITS
@@ -162,9 +173,12 @@ def _sparse_attn_paged_splitk_kernel(
     h_mask = offs_h < H
     offs_d = tl.arange(0, D)
 
+    n_window = N_WINDOW
+    if HAS_WINDOW_COUNTS:
+        n_window = tl.load(win_cnt_ptr + pid_b * stride_nb + pid_m * stride_nm)
     n_active = TOPK
     if HAS_COUNTS:
-        n_active = N_WINDOW + tl.load(cnt_ptr + pid_b * stride_nb + pid_m * stride_nm)
+        n_active = n_window + tl.load(cnt_ptr + pid_b * stride_nb + pid_m * stride_nm)
 
     # BLOCK_T-aligned slices so no program straddles a tile; trailing splits fall off the end
     # and exit, which is how a short candidate list stops paying for the full grid.
@@ -184,12 +198,15 @@ def _sparse_attn_paged_splitk_kernel(
             q_ptr + pid_b * stride_qb + pid_m * stride_qm
             + offs_h[:, None] * stride_qh + offs_d[None, :] * stride_qd
         )
-        q = tl.load(q_ptrs, mask=h_mask[:, None], other=0.0)
-        q_r_ptrs = (
-            q_ptr + pid_b * stride_qb + pid_m * stride_qm
-            + offs_h[:, None] * stride_qh + (NOPE + offs_r)[None, :] * stride_qd
-        )
-        q_r = tl.load(q_r_ptrs, mask=h_mask[:, None], other=0.0)
+        if IS_PACKED:
+            q = tl.load(q_ptrs, mask=h_mask[:, None], other=0.0)
+            q_r_ptrs = (
+                q_ptr + pid_b * stride_qb + pid_m * stride_qm
+                + offs_h[:, None] * stride_qh + (NOPE + offs_r)[None, :] * stride_qd
+            )
+            q_r = tl.load(q_r_ptrs, mask=h_mask[:, None], other=0.0)
+        else:
+            q = tl.load(q_ptrs, mask=h_mask[:, None], other=0.0).to(tl.float32)
         idx_base = idx_ptr + pid_b * stride_ib + pid_m * stride_im
 
         for start in range(split_start, split_end, BLOCK_T):
@@ -197,11 +214,16 @@ def _sparse_attn_paged_splitk_kernel(
             t_mask = offs_t < split_end
             idxs = tl.load(idx_base + offs_t * stride_it, mask=t_mask, other=-1)
             valid = idxs >= 0
-            is_win = offs_t < N_WINDOW
+            is_win = offs_t < n_window
             base = tl.multiple_of(tl.where(is_win, win_ptr, cmp_ptr), 16)
-            row_ptr = base + tl.maximum(idxs, 0).to(tl.int64) * ROW_BYTES
-            kv, kv_r = load_rope_split(row_ptr, valid, offs_d, D)
-            scores = tl.dot(q_r, tl.trans(kv_r), tl.dot(q, tl.trans(kv))) * scale
+            if IS_PACKED:
+                row_ptr = base + tl.maximum(idxs, 0).to(tl.int64) * ROW_BYTES
+                kv, kv_r = load_rope_split(row_ptr, valid, offs_d, D)
+                scores = tl.dot(q_r, tl.trans(kv_r), tl.dot(q, tl.trans(kv))) * scale
+            else:
+                kv_ptrs = base[:, None] + tl.maximum(idxs, 0).to(tl.int64)[:, None] * ROW_BYTES + offs_d[None, :]
+                kv = tl.load(kv_ptrs, mask=valid[:, None], other=0.0).to(tl.float32)
+                scores = tl.dot(q, tl.trans(kv)) * scale
             scores = tl.where(valid[None, :], scores, -float("inf"))
 
             m_new = tl.maximum(m_i, tl.max(scores, axis=1))
@@ -209,30 +231,55 @@ def _sparse_attn_paged_splitk_kernel(
             p = tl.where(valid[None, :], tl.exp(scores - m_new[:, None]), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None] + tl.dot(p.to(kv.dtype), kv)
-            acc_r = acc_r * alpha[:, None] + tl.dot(p.to(kv_r.dtype), kv_r)
+            if IS_PACKED:
+                acc_r = acc_r * alpha[:, None] + tl.dot(p.to(kv_r.dtype), kv_r)
             m_i = m_new
 
     # Normalized partial + its lse; an empty (or all-masked) split reports lse = -inf so the
     # merge's exp(lse - m) weight is exactly 0.
     out = tl.where(l_i[:, None] == 0.0, 0.0, acc / l_i[:, None])
+    if IS_PACKED:
+        out_r = tl.where(l_i[:, None] == 0.0, 0.0, acc_r / l_i[:, None])
     lse = tl.where(l_i == 0.0, -float("inf"), m_i + tl.log(l_i))
 
-    mid_base = (
-        mid_o_ptr + pid_b * stride_mb + pid_m * stride_mm
-        + offs_h[:, None] * stride_mh + split_id * stride_ms + offs_d[None, :] * stride_md
-    )
-    tl.store(mid_base, out, mask=h_mask[:, None] & (offs_d < NOPE)[None, :])
-    out_r = tl.where(l_i[:, None] == 0.0, 0.0, acc_r / l_i[:, None])
-    mid_r = (
-        mid_o_ptr + pid_b * stride_mb + pid_m * stride_mm
-        + offs_h[:, None] * stride_mh + split_id * stride_ms + (NOPE + offs_r)[None, :] * stride_md
-    )
-    tl.store(mid_r, out_r, mask=h_mask[:, None])
-    lse_base = (
-        mid_lse_ptr + pid_b * stride_lb + pid_m * stride_lm
-        + offs_h * stride_lh + split_id * stride_ls
-    )
-    tl.store(lse_base, lse, mask=h_mask)
+    if PACKED_HEAD_GROUPS:
+        tl.static_assert(NUM_SPLITS == 1)
+        # the sink is one more key with zero value; -inf on every rank but one
+        sink = tl.load(sink_ptr + offs_h, h_mask, other=-float("inf"))
+        maximum = tl.maximum(sink, lse)
+        alpha = tl.where(sink == -float("inf"), 0.0, tl.exp(sink - maximum))
+        beta = tl.where(lse == -float("inf"), 0.0, tl.exp(lse - maximum))
+        denom = alpha + beta
+        scale_o = tl.where(denom > 0, beta / denom, 0.0)
+        lse = tl.where(denom > 0, maximum + tl.log(denom), -float("inf"))
+        local_h = H // PACKED_HEAD_GROUPS
+        # [groups, b, 1, local_h, D + 1]: the batch axis is the grid's axis 1
+        row = (offs_h // local_h) * (tl.num_programs(1) * local_h) + pid_b * local_h + offs_h % local_h
+        if IS_PACKED:
+            tl.store(mid_o_ptr + row[:, None] * (D + 1) + offs_d[None, :], out * scale_o[:, None], mask=h_mask[:, None] & (offs_d < NOPE)[None, :])
+            tl.store(mid_o_ptr + row[:, None] * (D + 1) + (NOPE + offs_r)[None, :], out_r * scale_o[:, None], mask=h_mask[:, None])
+        else:
+            tl.store(mid_o_ptr + row[:, None] * (D + 1) + offs_d[None, :], out * scale_o[:, None], mask=h_mask[:, None])
+        tl.store(mid_o_ptr + row * (D + 1) + D, lse, mask=h_mask)
+    else:
+        mid_base = (
+            mid_o_ptr + pid_b * stride_mb + pid_m * stride_mm
+            + offs_h[:, None] * stride_mh + split_id * stride_ms + offs_d[None, :] * stride_md
+        )
+        if IS_PACKED:
+            tl.store(mid_base, out, mask=h_mask[:, None] & (offs_d < NOPE)[None, :])
+            mid_r = (
+                mid_o_ptr + pid_b * stride_mb + pid_m * stride_mm
+                + offs_h[:, None] * stride_mh + split_id * stride_ms + (NOPE + offs_r)[None, :] * stride_md
+            )
+            tl.store(mid_r, out_r, mask=h_mask[:, None])
+        else:
+            tl.store(mid_base, out, mask=h_mask[:, None])
+        lse_base = (
+            mid_lse_ptr + pid_b * stride_lb + pid_m * stride_lm
+            + offs_h * stride_lh + split_id * stride_ls
+        )
+        tl.store(lse_base, lse, mask=h_mask)
 
 
 @triton.jit
