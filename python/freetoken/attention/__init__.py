@@ -9,12 +9,15 @@ from freetoken.utils import Registry, init_logger
 from .base import AttentionSpec, AttnType, BaseAttnBackend, BaseAttnMetadata, HybridBackend
 
 if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
     from freetoken.models import ModelConfig
 
 logger = init_logger(__name__)
 
 
 class BackendCreator(Protocol):
+    """A creator whose BackendInfo declares ``context_parallel`` also takes ``context=``."""
+
     def __call__(self, config: ModelConfig) -> BaseAttnBackend: ...
 
 
@@ -38,6 +41,8 @@ class BackendInfo:
     uniform_extend_graph: Literal["none", "host_plan", "device"] = "none"
     # KV storage formats forward() can read natively (kvcache/format.py names)
     kv_formats: frozenset[str] = frozenset({"none"})
+    # Whether the creator takes a ParallelGroup (``context=``) and attends KV rows split over it (--enable-dcp).
+    context_parallel: bool = False
 
 
 SUPPORTED_ATTENTION_BACKENDS = Registry[BackendCreator]("Attention Backend")
@@ -103,12 +108,12 @@ def create_triton_backend(config: ModelConfig):
 
 @SUPPORTED_ATTENTION_BACKENDS.register(
     "dsv4_sparse",
-    BackendInfo(supported_types=frozenset({AttnType.DSV4}), kv_formats=frozenset({FP8_DS_MLA.name})),
+    BackendInfo(supported_types=frozenset({AttnType.DSV4}), kv_formats=frozenset({FP8_DS_MLA.name}), context_parallel=True),
 )
-def create_dsv4_sparse_backend(config: ModelConfig):
+def create_dsv4_sparse_backend(config: ModelConfig, context: ParallelGroup | None = None):
     from .dsv4_sparse import DSV4SparseAttnBackend
 
-    return DSV4SparseAttnBackend(config)
+    return DSV4SparseAttnBackend(config, context=context)
 
 
 @SUPPORTED_ATTENTION_BACKENDS.register(
@@ -123,14 +128,18 @@ def create_dsv41_sparse_backend(config: ModelConfig):
 
 @SUPPORTED_ATTENTION_BACKENDS.register(
     "dsa",
-    BackendInfo(supported_types=frozenset({AttnType.MLA, AttnType.DSA}), kv_formats=ROW_SCALE_FORMATS),
+    BackendInfo(
+        supported_types=frozenset({AttnType.MLA, AttnType.DSA}), kv_formats=ROW_SCALE_FORMATS, context_parallel=True
+    ),
 )
-def create_dsa_backend(config: ModelConfig):
+def create_dsa_backend(config: ModelConfig, context: ParallelGroup | None = None):
     # MLA with a grouped index (index_ratio > 1) is the kpool indexer layout.
     if any(s.mla and s.index_ratio > 1 for s in config.kv_cache_group_specs()):
         from .dsa_indexer_kpool import Glm5NextDSABackend
 
-        return Glm5NextDSABackend(config)
+        return Glm5NextDSABackend(config, context=context)
+    if context is not None:
+        raise ValueError("only the kpool DSA backend (GLM-5.3) attends KV rows split by context")
     from .dsa import DSAAttnBackend
 
     return DSAAttnBackend(config)
@@ -193,14 +202,18 @@ def validate_attn_backend(backend: str, allow_auto: bool = True):
 def create_attention_backend(
     backend: str,
     config: ModelConfig,
+    *,
+    context: ParallelGroup | None = None,
 ) -> BaseAttnBackend:
+    """``context``: the ParallelGroup the KV rows split over (--enable-dcp), handed to a backend that declares
+    ``context_parallel``; None keeps every row on every rank."""
     validate_attn_backend(backend, allow_auto=False)
     if "," in backend:
         p_backend, d_backend = backend.split(",", 1)
         if p_backend != d_backend:
             logger.info(f"Using hybrid attention backend: prefill={p_backend}, decode={d_backend}")
-            p_backend = create_attention_backend(p_backend, config)
-            d_backend = create_attention_backend(d_backend, config)
+            p_backend = create_attention_backend(p_backend, config, context=context)
+            d_backend = create_attention_backend(d_backend, config, context=context)
             return HybridBackend(p_backend, d_backend)
         backend = p_backend  # both are the same, fall through to single backend
         logger.warning(f"P/D attention backends are the same: {backend}, using single backend.")
@@ -208,9 +221,14 @@ def create_attention_backend(
     from freetoken.core import get_global_ctx
 
     kv_format = get_global_ctx().kv_cache.kv_format
-    if kv_format.name not in attention_backend_info(backend).kv_formats:
+    info = attention_backend_info(backend)
+    if kv_format.name not in info.kv_formats:
         raise ValueError(f"attention backend {backend!r} cannot read {kv_format.name} KV")
-    return SUPPORTED_ATTENTION_BACKENDS[backend](config)
+    if context is None:
+        return SUPPORTED_ATTENTION_BACKENDS[backend](config)
+    if not info.context_parallel:
+        raise ValueError(f"attention backend {backend!r} cannot attend KV rows split by context (--enable-dcp)")
+    return SUPPORTED_ATTENTION_BACKENDS[backend](config, context=context)
 
 
 __all__ = [

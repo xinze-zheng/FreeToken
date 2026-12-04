@@ -18,6 +18,7 @@ from .impl import DistributedImpl
 
 if TYPE_CHECKING:
     from freetoken.layers.quantization.moe.shard import Interval
+    from .info import DistributedInfo
 
 
 class ParallelGroup:
@@ -36,6 +37,12 @@ class ParallelGroup:
     def is_bound(self) -> bool:
         return self.size == 1 or self._impl is not None
 
+    @property
+    def info(self) -> DistributedInfo:
+        from .info import DistributedInfo
+
+        return DistributedInfo(self.rank, self.size)
+
     def is_primary(self) -> bool:
         return self.rank == 0
 
@@ -47,6 +54,8 @@ class ParallelGroup:
         self._impl = impl
 
     def close(self) -> None:
+        if self._impl is not None:
+            self._impl.destroy()
         self._impl = None
 
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
@@ -63,6 +72,22 @@ class ParallelGroup:
             raise RuntimeError(f"ParallelGroup(rank={self.rank}, size={self.size}) has no bound communicator")
         return self._impl.all_gather(x)
 
+    def all_gather_into(self, out: torch.Tensor, x: torch.Tensor, *, async_op: bool = False):
+        if self.size == 1:
+            out.copy_(x)
+            return None
+        if self._impl is None:
+            raise RuntimeError(f"ParallelGroup(rank={self.rank}, size={self.size}) has no bound communicator")
+        return self._impl.all_gather_into(out, x, async_op=async_op)
+
+    def reduce_scatter_into(self, out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        if self.size == 1:
+            out.copy_(x)
+            return out
+        if self._impl is None:
+            raise RuntimeError(f"ParallelGroup(rank={self.rank}, size={self.size}) has no bound communicator")
+        return self._impl.reduce_scatter_into(out, x)
+
     def __repr__(self) -> str:
         return f"ParallelGroup(rank={self.rank}, size={self.size}, bound={self.is_bound})"
 
@@ -77,6 +102,8 @@ class ParallelState:
     tp: ParallelGroup
     # [start, stop) of each routed expert's intermediate dim this rank computes; None when unsplit
     expert_shard: Interval | None = None
+    # decode context parallel group splitting cached KV rows round-robin across ranks; None when unsplit
+    dcp: ParallelGroup | None = None
 
 
 _PARALLEL_STATE: ParallelState | None = None
@@ -106,6 +133,8 @@ def get_parallel() -> ParallelState:
 def destroy_parallel_state() -> None:
     global _PARALLEL_STATE
     if _PARALLEL_STATE is not None:
+        if _PARALLEL_STATE.dcp is not None:
+            _PARALLEL_STATE.dcp.close()
         _PARALLEL_STATE.tp.close()
         _PARALLEL_STATE = None
 
@@ -115,11 +144,12 @@ def parallel_state(
     *,
     tp: ParallelGroup | None = None,
     expert_shard: Interval | None = None,
+    dcp: ParallelGroup | None = None,
 ):
     """Temporarily install a ``ParallelState`` (for unit tests) and restore the prior state on exit."""
     global _PARALLEL_STATE
     prev = _PARALLEL_STATE
-    _PARALLEL_STATE = ParallelState(tp=tp or SINGLE_GROUP, expert_shard=expert_shard)
+    _PARALLEL_STATE = ParallelState(tp=tp or SINGLE_GROUP, expert_shard=expert_shard, dcp=dcp)
     try:
         yield _PARALLEL_STATE
     finally:

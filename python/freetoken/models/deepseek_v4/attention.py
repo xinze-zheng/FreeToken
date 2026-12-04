@@ -27,7 +27,8 @@ class Attention(BaseOP):
     prefill and decode use the same paged kernel."""
 
     def __init__(self, layer_id: int, args: DeepseekV4Args, *, quant_config=None, prefix: str = ""):
-        tp = get_parallel().tp
+        state = get_parallel()
+        tp, dcp = state.tp, state.dcp
         self.layer_id = layer_id
         self.dim = args.dim
         # under TP this rank owns a contiguous run of whole output groups and their heads
@@ -42,7 +43,9 @@ class Attention(BaseOP):
         self.eps = args.norm_eps
         self.max_image_tokens = args.vision_max_n_token
 
-        self.attn_sink = torch.empty(self.n_local_heads, dtype=torch.float32)
+        # under --enable-dcp every rank attends every head over its own KV rows, so it keeps every head's sink
+        sharded_sink = tp.size > 1 and dcp is None
+        self.attn_sink = torch.empty(self.n_local_heads if sharded_sink else args.n_heads, dtype=torch.float32)
         # the latent projections are replicated; wq_b holds this rank's heads, wo_b its output groups' inputs
         self.wq_a = LinearReplicated(self.dim, self.q_lora_rank, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wq_a")
         self.q_norm = RMSNorm(self.q_lora_rank, self.eps)
@@ -60,7 +63,8 @@ class Attention(BaseOP):
             quant_config=quant_config, prefix=f"{prefix}.wo_b",
         )
         if tp.size > 1:
-            self.register_shard("attn_sink", AxisShard(0), group=tp)
+            if sharded_sink:
+                self.register_shard("attn_sink", AxisShard(0), group=tp)
             self.register_shard("wo_a", AxisShard(0), group=tp)
         self.softmax_scale = self.head_dim ** -0.5
 
@@ -374,6 +378,8 @@ class Attention(BaseOP):
         q = self.wq_b.forward(q).unflatten(-1, (self.n_local_heads, self.head_dim))
         q = rms_norm(q, None, self.eps)
         apply_rotary_emb_decode(q[..., -rd:], freqs_t)  # per-row position freqs
+        # KV rows split by context: every rank's query heads start gathering under the compressor/indexer work
+        query_exchange = self.attn.begin_context_query(q)
 
         kv = self.wkv.forward(x)
         kv = self.kv_norm.forward(kv)
@@ -412,7 +418,7 @@ class Attention(BaseOP):
 
         o = self.attn.attend(
             q, self.layer_id, topk_idxs, n_window, self.attn_sink, self.softmax_scale,
-            cmp_counts=cmp_counts, has_compression=bool(ratio),
+            cmp_counts=cmp_counts, has_compression=bool(ratio), query_exchange=query_exchange,
         )
         apply_rotary_emb_decode(o[..., -rd:], freqs_t, True)  # per-row position freqs (inverse)
         return self._wo(o, B, 1)

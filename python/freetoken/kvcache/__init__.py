@@ -9,11 +9,14 @@ if TYPE_CHECKING:
     from freetoken.models import ModelConfig
 
 from .base import (
+    UNSPLIT,
     BaseCacheHandle,
     BaseKVCachePool,
     BasePrefixCache,
+    KVSplit,
     MatchResult,
     SizeInfo,
+    config_kv_split,
 )
 from .format import NONE, KVFormat
 
@@ -142,6 +145,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         num_speculative_tokens=getattr(config, "decode_rows_per_req", 1) - 1,
         kv_format=getattr(config, "kv_format", NONE),
         num_state_rows=num_state_rows,
+        split=config_kv_split(config),
     )
 
 
@@ -156,6 +160,8 @@ def create_kvcache_pool(
     num_speculative_tokens: int = 0,
     kv_format: KVFormat = NONE,
     num_state_rows: Sequence[int] = (),
+    *,
+    split: KVSplit = UNSPLIT,
 ) -> BaseKVCachePool:
     if model_config.has_swa_attention:
         from .hybrid_swa_pool import HybridSWAKVCache, ordered_window_states
@@ -171,6 +177,7 @@ def create_kvcache_pool(
             kv_format=kv_format,
             window_states=ordered_window_states(model_config),
             num_state_rows=num_state_rows,
+            split=split,
         )
 
     from .mha_pool import MHAKVCache
@@ -213,6 +220,7 @@ def create_kvcache_pool(
             index_head_dim=spec.index_head_dim,
             num_index_layers=spec.num_index_layers,
             kv_format=kv_format,
+            split=split,
         )
 
     # QSA (Qwen3.8-Flash-Next): the same GQA group, but it stores one index key per
@@ -241,6 +249,7 @@ def create_kvcache_pool(
             layer_ids=spec.layer_ids,
             mrope=model_config.model_is_mrope,
             kv_format=kv_format,
+            split=split,
         )
 
     if len(kv_specs) == 1 and kv_specs[0].mla:
@@ -262,6 +271,7 @@ def create_kvcache_pool(
                 num_index_layers=spec.num_index_layers,
                 layer_ids=layer_ids,
                 kv_format=kv_format,
+                split=split,
             )
             if spec.index_ratio > 1:
                 # kpool tail rings are keyed by Req.table_idx; + 1 covers the dummy request row.
@@ -282,6 +292,7 @@ def create_kvcache_pool(
             device=device,
             layer_ids=layer_ids,
             kv_format=kv_format,
+            split=split,
         )
 
     spec = kv_specs[0] if len(kv_specs) == 1 else None
@@ -295,6 +306,7 @@ def create_kvcache_pool(
         dtype=dtype,
         layer_ids=layer_ids,
         kv_format=kv_format,
+        split=split,
     )
 
 

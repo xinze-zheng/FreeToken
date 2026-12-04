@@ -21,6 +21,7 @@ from typing import Sequence
 
 import torch
 
+from .base import UNSPLIT, KVSplit
 from .format import NONE, KVFormat
 from .mha_pool import MHAKVCache
 
@@ -48,6 +49,7 @@ class BSAKVCache(MHAKVCache):
         num_index_layers: int,
         layer_ids: Sequence[int] | None = None,
         kv_format: KVFormat = NONE,
+        split: KVSplit = UNSPLIT,
     ) -> None:
         self._index_head_dim = index_head_dim
         self._num_index_layers = num_index_layers
@@ -70,6 +72,7 @@ class BSAKVCache(MHAKVCache):
             device=device,
             layer_ids=layer_ids,
             kv_format=kv_format,
+            split=split,
         )
         self._zero_kv_slabs()
         self._alloc_index_slab(num_pages)

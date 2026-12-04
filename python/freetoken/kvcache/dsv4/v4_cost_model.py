@@ -23,6 +23,8 @@ import os
 
 from dataclasses import dataclass, field
 
+from freetoken.distributed import DistributedInfo
+
 from .row_format import FP4_E8M0_B32, FP8_E8M0_B64_ROPE
 
 # row formats of the window / compressed KV and the indexer keys (--kv-cache-dtype fp8_ds_mla)
@@ -58,18 +60,28 @@ def _index_bytes(args) -> int:
     return IDX_FMT.row_bytes(args.index_head_dim)
 
 
-def _state_bytes(args, ratio: int) -> int:
+def _state_bytes(args, ratio: int, dcp: int = 1) -> int:
     overlap = 1 if ratio == 4 else 0
-    return 2 * (1 + overlap) * args.head_dim * _FP32_BYTES
+    return 2 * (1 + overlap) * (args.head_dim // dcp) * _FP32_BYTES
 
 
-def _idx_state_bytes(args) -> int:
+def _idx_state_bytes(args, dcp: int = 1) -> int:
     # Indexer compressor (ratio-4 only): same ring geometry as the attention
     # compress-state ring but keyed on ``index_head_dim`` (overlap always True).
-    return 2 * 2 * args.index_head_dim * _FP32_BYTES
+    return 2 * 2 * (args.index_head_dim // dcp) * _FP32_BYTES
 
 
-def dsv4_cache_per_page(args, swa_ratio: float, P: int = 128) -> int:
+def _stripe(rows: int, row_bytes: int, dcp: int) -> int:
+    """One rank's share of ``rows`` rows split round-robin over ``dcp`` ranks, priced over the whole stripe."""
+    return rows * row_bytes if dcp == 1 else -(-rows * row_bytes // dcp)
+
+
+def _local_rows(rows: int, dcp: int) -> int:
+    """The rows one rank allocates of ``rows`` split round-robin over ``dcp`` ranks: ceil(rows / dcp)."""
+    return rows if dcp == 1 else -(-rows // dcp)
+
+
+def dsv4_cache_per_page(args, swa_ratio: float, P: int = 128, *, dcp: int = 1) -> int:
     """Bytes per P-token across ALL tiers, summed over layers per ratio class.
 
     Window term scaled by ``swa_ratio``; compressed ``1/ratio``; indexer ``1/4``
@@ -85,23 +97,23 @@ def dsv4_cache_per_page(args, swa_ratio: float, P: int = 128) -> int:
     total = 0
     for ratio in tuple(args.compress_ratios)[: args.n_layers]:
         # Window tier exists on EVERY layer (all-sliding), scaled by swa_ratio.
-        total += round(swa_ratio * P) * kv_b
+        total += _stripe(round(swa_ratio * P), kv_b, dcp)
         if ratio == 0:
             continue
         # Compressed KV: P//ratio blocks per page.
-        total += (P // ratio) * kv_b
+        total += _stripe(P // ratio, kv_b, dcp)
         # Indexer KV: P//4 blocks per page (ratio-4 only).
         if ratio == 4:
-            total += (P // 4) * idx_b
+            total += _stripe(P // 4, idx_b, dcp)
             # Indexer compress-state ring: its own pool (ring_size=8, fp32), sized off
             # the window pages -> swa_ratio-scaled per full page.
-            total += round(swa_ratio * ring_size_for_ratio(4)) * _idx_state_bytes(args)
+            total += round(swa_ratio * ring_size_for_ratio(4)) * _idx_state_bytes(args, dcp)
         # Compress-state ring: ring_size slots per WINDOW page (swa_ratio-scaled), fp32.
-        total += round(swa_ratio * ring_size_for_ratio(ratio)) * _state_bytes(args, ratio)
+        total += round(swa_ratio * ring_size_for_ratio(ratio)) * _state_bytes(args, ratio, dcp)
     return int(total)
 
 
-def dsv4_kv_unit_bytes(args, P: int = 128) -> int:
+def dsv4_kv_unit_bytes(args, P: int = 128, *, dcp: int = 1) -> int:
     """FULL-tier bytes per full-history token: compressed KV + indexer KV + the full->window
     mapping. These tiers scale with the full anchor (``cmp_blocks = full_token // ratio``), so
     the cost is independent of ``swa_ratio``. The window pool and its state rings are NOT here --
@@ -113,26 +125,26 @@ def dsv4_kv_unit_bytes(args, P: int = 128) -> int:
     for ratio in tuple(args.compress_ratios)[: args.n_layers]:
         if ratio == 0:
             continue
-        per_page += (P // ratio) * kv_b  # compressed KV
+        per_page += _stripe(P // ratio, kv_b, dcp)  # compressed KV
         if ratio == 4:
-            per_page += (P // 4) * idx_b  # indexer KV
+            per_page += _stripe(P // 4, idx_b, dcp)  # indexer KV
     return -(-per_page // P)  # ceil to bytes/token (conservative slider max)
 
 
-def dsv4_window_unit_bytes(args, P: int = 128) -> int:
+def dsv4_window_unit_bytes(args, P: int = 128, *, dcp: int = 1) -> int:
     """WINDOW(swa)-tier bytes per window token: the sliding KV pool (every layer) plus the
     compress-state and indexer-state rings (both sized off the window pages,
     ``state_slots = n_win_pages * ring_size``). Independent of ``swa_ratio`` -- the ratio only sets
     how many window tokens exist, not the per-token cost. This is ``swa_bytes_per_token``."""
     kv_b = _kv_bytes(args)
     ratios = tuple(args.compress_ratios)[: args.n_layers]
-    per_page = len(ratios) * P * kv_b  # window KV: P slots per page, every layer
+    per_page = len(ratios) * _stripe(P, kv_b, dcp)  # window KV: P slots per page, every layer
     for ratio in ratios:
         if ratio == 0:
             continue
-        per_page += ring_size_for_ratio(ratio) * _state_bytes(args, ratio)  # attn ring
+        per_page += ring_size_for_ratio(ratio) * _state_bytes(args, ratio, dcp)  # attn ring
         if ratio == 4:
-            per_page += ring_size_for_ratio(4) * _idx_state_bytes(args)  # indexer ring
+            per_page += ring_size_for_ratio(4) * _idx_state_bytes(args, dcp)  # indexer ring
     return -(-per_page // P)  # ceil to bytes/window-token
 
 
@@ -156,10 +168,16 @@ class DSV4PoolSizes:
     # Indexer compress-state ring (ratio-4 layers only; ``None`` elsewhere). Its
     # own pool, distinct from ``state_slots`` (which is the attention ring).
     idx_state_slots: list[int | None] = field(default_factory=list)
+    rows: DistributedInfo | None = None
+
+    @property
+    def dcp(self) -> int:
+        return 1 if self.rows is None else self.rows.size
 
 
 def dsv4_pool_sizes(
-    num_pages: int, args, swa_ratio: float, P: int = 128, n_win_pages: int | None = None
+    num_pages: int, args, swa_ratio: float, P: int = 128, n_win_pages: int | None = None,
+    *, rows: DistributedInfo | None = None,
 ) -> DSV4PoolSizes:
     full_token = num_pages * P
 
@@ -204,6 +222,7 @@ def dsv4_pool_sizes(
         state_slots=state_slots,
         ring_sizes=ring_sizes,
         idx_state_slots=idx_state_slots,
+        rows=rows,
     )
 
 
@@ -217,17 +236,18 @@ def dsv4_pool_bytes(sizes: DSV4PoolSizes, args, n_scratch: int = 1) -> int:
     kv_b = _kv_bytes(args)
     idx_b = _index_bytes(args)
     ratios = tuple(args.compress_ratios)[: args.n_layers]
+    dcp = sizes.dcp
 
-    total = len(ratios) * sizes.n_win_slots * kv_b  # window pool, every layer
+    total = len(ratios) * _local_rows(sizes.n_win_slots, dcp) * kv_b  # window pool, every layer
     total += (sizes.full_token + 1) * _INT64_BYTES  # full_to_window (+ sentinel row)
     for L, ratio in enumerate(ratios):
         if ratio == 0:
             continue
-        total += (sizes.cmp_blocks[L] + n_scratch) * kv_b
-        total += (sizes.state_slots[L] + 1) * _state_bytes(args, ratio)
+        total += _local_rows(sizes.cmp_blocks[L] + n_scratch, dcp) * kv_b
+        total += (sizes.state_slots[L] + 1) * _state_bytes(args, ratio, dcp)
         if ratio == 4:
-            total += (sizes.idx_blocks[L] + n_scratch) * idx_b
-            total += (sizes.idx_state_slots[L] + 1) * _idx_state_bytes(args)
+            total += _local_rows(sizes.idx_blocks[L] + n_scratch, dcp) * idx_b
+            total += (sizes.idx_state_slots[L] + 1) * _idx_state_bytes(args, dcp)
     return int(total)
 
 
@@ -238,6 +258,8 @@ def dsv4_solve_num_pages(
     floor_win_pages: int,
     P: int = 128,
     n_scratch: int = 1,
+    *,
+    rows: DistributedInfo | None = None,
 ) -> DSV4PoolSizes:
     """Largest budget-respecting pool: max ``num_pages`` with exact
     ``dsv4_pool_bytes(sizes(num_pages, win=max(floor, ceil(r*num)))) <= available_bytes``.
@@ -249,7 +271,7 @@ def dsv4_solve_num_pages(
     """
     def _sizes(num: int) -> DSV4PoolSizes:
         win = max(floor_win_pages, (round(swa_ratio * num * P) + P - 1) // P)
-        return dsv4_pool_sizes(num, args, swa_ratio, P=P, n_win_pages=win)
+        return dsv4_pool_sizes(num, args, swa_ratio, P=P, n_win_pages=win, rows=rows)
 
     lo = max(floor_win_pages, 2)  # full history must at least cover the window working set
     if dsv4_pool_bytes(_sizes(lo), args, n_scratch) > available_bytes:
@@ -258,7 +280,8 @@ def dsv4_solve_num_pages(
             f"({lo} pages incl. the window working-set floor {floor_win_pages}); "
             "raise memory_ratio or lower max_running_req/max_seq_len"
         )
-    hi = max(lo, available_bytes // max(1, dsv4_cache_per_page(args, 0.0, P)))
+    dcp = 1 if rows is None else rows.size
+    hi = max(lo, available_bytes // max(1, dsv4_cache_per_page(args, 0.0, P, dcp=dcp)))
     while dsv4_pool_bytes(_sizes(hi), args, n_scratch) <= available_bytes:
         hi *= 2  # cheap upper bracket (cache_per_page(0.0) undercounts the window term)
     while lo < hi - 1:
@@ -273,22 +296,27 @@ def dsv4_solve_num_pages(
 _AUTO_KV_SLACK_BYTES = 2 << 30  # absorbs plan-vs-measured drift (observed ~265MiB) and leaves a usable pool
 
 
-def dsv4_auto_cost_model(args, swa_ratio, floor_win_pages, P=128, n_scratch=1):
+def dsv4_auto_cost_model(args, swa_ratio, floor_win_pages, P=128, n_scratch=1, *, rows: DistributedInfo | None = None):
     """Affine (cache_per_page, fixed_cache_size, min_reserve_tokens) for the MoE-first auto planner:
     exact marginal per-page cost across all tiers (+ the full_to_window mapping), a fixed intercept
     anchored at the minimal viable pool, and a reserve floor covering the window working set plus a
     slack absorbing plan-vs-measured drift. Conservative at the shipped swa_ratio; an extreme
     swa_ratio can dip <1% under exact (harmless -- num_pages is re-solved byte-exactly from
     measured memory)."""
-    per_page = dsv4_cache_per_page(args, swa_ratio, P) + P * _INT64_BYTES
+    dcp = 1 if rows is None else rows.size
+    per_page = dsv4_cache_per_page(args, swa_ratio, P, dcp=dcp) + P * _INT64_BYTES
     n0 = max(floor_win_pages, 2)
     win0 = max(floor_win_pages, (round(swa_ratio * n0 * P) + P - 1) // P)
     base = dsv4_pool_bytes(
-        dsv4_pool_sizes(n0, args, swa_ratio, P=P, n_win_pages=win0), args, n_scratch
+        dsv4_pool_sizes(n0, args, swa_ratio, P=P, n_win_pages=win0, rows=rows), args, n_scratch
     )
     slack_pages = -(-_AUTO_KV_SLACK_BYTES // per_page)
     min_reserve_tokens = (n0 + slack_pages) * P
-    return per_page, max(0, base - n0 * per_page), min_reserve_tokens
+    rounding = 0
+    if dcp > 1:
+        for ratio in tuple(args.compress_ratios)[: args.n_layers]:
+            rounding += _kv_bytes(args) * (2 if ratio else 1) + (_index_bytes(args) if ratio == 4 else 0)
+    return per_page, max(0, base - n0 * per_page) + rounding, min_reserve_tokens
 
 
 __all__ = [
@@ -309,6 +337,13 @@ __all__ = [
 # geometry-only). Window:full decoupling: the window tier is all-sliding (only the last 128
 # positions are read), so it needs only ~swa_ratio of full history; cmp/idx tiers stay sized
 # to the FULL history. The ratio lives on the config (a runtime rebuild can change it).
+
+
+def _dsv4_rows(config) -> DistributedInfo | None:
+    """The ranks the engine split this rank's KV rows over (EngineConfig.kv_split), None for every row."""
+    from ..base import config_kv_split
+
+    return config_kv_split(config).rows
 
 
 def _dsv4_swa_ratio(config) -> float:
@@ -346,7 +381,7 @@ def _dsv4_pool_sizes(config, num_pages: int, num_swa_pages: int | None = None):
         num_pages = max(2, int(override))  # in 128-pages; keep >=2 so the dummy page + 1 fit
         return dsv4_pool_sizes(
             num_pages=num_pages, args=config.model_config.dsv4_args,
-            swa_ratio=swa_ratio, P=P,
+            swa_ratio=swa_ratio, P=P, rows=_dsv4_rows(config),
         )
 
     floor_pages = _dsv4_window_floor_pages(config, P)
@@ -366,4 +401,5 @@ def _dsv4_pool_sizes(config, num_pages: int, num_swa_pages: int | None = None):
         swa_ratio=swa_ratio,
         P=P,
         n_win_pages=win,
+        rows=_dsv4_rows(config),
     )

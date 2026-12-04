@@ -204,6 +204,7 @@ class MTPProposer(Proposer):
     def attach(self, ctx: DraftContext) -> None:
         from freetoken.attention import create_attention_backend
         from freetoken.kvcache import create_kvcache_pool
+        from freetoken.kvcache.base import config_kv_split
 
         super().attach(ctx)
         cfg = self.draft.draft_config(with_resident_moe(self.config.model_config))
@@ -215,6 +216,7 @@ class MTPProposer(Proposer):
                 model_config=cfg, num_pages=ctx.num_pages + 1, page_size=self.config.page_size, dtype=self.dtype,
                 device=ctx.device, num_req_slots=rows, num_speculative_tokens=self.k,
                 kv_format=getattr(self.config, "kv_format", NONE),
+                split=config_kv_split(self.config),
             )
         width = self.draft.relay_width(self.config.model_config)
         self.relay = HiddenRelay(rows, width, self.dtype, ctx.device)

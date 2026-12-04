@@ -343,6 +343,16 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--enable-dcp",
+        action="store_true",
+        default=ServerArgs.enable_dcp,
+        help=(
+            "Decode context parallelism: split the cached KV rows round-robin over every --tp rank, so the same VRAM "
+            "holds more tokens. Needs --tp 2 or more, a DCP-capable model (DeepSeek-V4, GLM-5.3), and --disable-pynccl."
+        ),
+    )
+
+    parser.add_argument(
         "--gpu",
         type=_lazy_gpu_arg,
         default=ServerArgs.gpu,

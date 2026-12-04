@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import ClassVar, NamedTuple
 
 import torch
+from freetoken.distributed import DistributedInfo, ParallelGroup
 from freetoken.utils import div_even, init_logger, mem_GB
 
 from .format import NONE, KVFormat
@@ -16,6 +17,50 @@ class CacheRebuildRejected(Exception):
     """A runtime cache rebuild was rejected BEFORE any destructive free (e.g. the
     requested geometry does not fit). The old caches are intact and serving continues --
     this is recoverable, unlike a failure after the free."""
+
+
+@dataclass(frozen=True)
+class KVSplit:
+    """How one rank's caches divide the model's per-request state. The engine resolves it once per rank, before any
+    pool is sized (``EngineConfig.kv_split``), and every pool sizes itself from it, never from the TP group.
+
+    ``heads``: the ranks KV heads and linear-state (GDN/KDA) heads divide over.
+    ``rows``: the ranks cached rows divide over by context (decode context parallelism, ``ParallelState.dcp``): row
+    ``s`` lives on rank ``s % size`` at local row ``s // size``; None keeps every row on every rank. Only a pool family
+    that reads it splits its rows (``MLAKVCache``, ``DSV4PagedKVCache``); page tables and prefix-cache addresses stay
+    global."""
+
+    heads: DistributedInfo
+    rows: DistributedInfo | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.heads, ParallelGroup):
+            object.__setattr__(self, "heads", self.heads.info)
+        if isinstance(self.rows, ParallelGroup):
+            object.__setattr__(self, "rows", self.rows.info)
+
+    def local_heads(self, num_heads: int) -> int:
+        """This rank's share of ``num_heads``; fewer heads than ranks are replicated."""
+        return div_even(num_heads, self.heads.size, allow_replicate=True)
+
+    def local_rows(self, rows: int) -> int:
+        """How many of ``rows`` consecutive cached rows this rank holds at most: ceil(rows / size)."""
+        return rows if self.rows is None else -(-rows // self.rows.size)
+
+
+# one rank holding every head: the default of pools built outside the engine (tests, op harnesses)
+UNSPLIT = KVSplit(DistributedInfo(0, 1))
+
+
+def config_kv_split(config) -> KVSplit:
+    """The split the engine resolved for this rank, for the cost functions that size a pool before it exists."""
+    split = getattr(config, "kv_split", None)
+    if split is not None:
+        return split
+    tp = getattr(config, "tp_info", None)
+    if tp is not None and tp.size == 1 and not getattr(config, "enable_dcp", False):
+        return UNSPLIT
+    raise RuntimeError("EngineConfig.kv_split is unset: the engine resolves it before any pool is sized")
 
 
 def spec_kv_bytes_per_token(spec, config, fmt: KVFormat = NONE) -> int:
@@ -30,7 +75,7 @@ def spec_kv_bytes_per_token(spec, config, fmt: KVFormat = NONE) -> int:
     per_token = (
         (1 if spec.mla else 2)  # MLA latent groups store one slab (V aliases K)
         * fmt.row_bytes(spec.head_dim, config.dtype, segments=2 if spec.mla else 1)
-        * div_even(spec.num_kv_heads, config.tp_info.size, allow_replicate=True)
+        * config_kv_split(config).local_heads(spec.num_kv_heads)
         * spec.num_layers
     )
     return per_token + spec.index_head_dim * spec.num_index_layers * 2 // spec.index_ratio

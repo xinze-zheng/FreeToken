@@ -64,6 +64,102 @@ def test_pool_tiers_present_per_ratio():
                 assert pool.idx_pool[L] is None
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_context_split_rows_interleave_into_the_whole_pool(size):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from freetoken.distributed import ParallelGroup
+    from freetoken.kvcache import create_kv_pool
+    from freetoken.kvcache.base import UNSPLIT, KVSplit
+    from freetoken.kvcache.dsv4.v4_cost_model import dsv4_pool_bytes
+
+    dev = torch.device("cuda")
+    args, scratch = _args(), 3
+
+    def build(rows):
+        split = KVSplit(UNSPLIT.heads, rows)
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(dsv4_args=args), max_seq_len=1024, page_size=P, max_running_req=scratch - 1,
+            cache_type="swa_radix", swa_full_tokens_ratio=0.5, swa_num_pages_override=None,
+            kv_split=split,
+        )
+        pool = create_kv_pool(config, 16, dev, torch.bfloat16)
+        assert pool.row_split == split.rows
+        assert pool.total_bytes() == dsv4_pool_bytes(pool.sizes, args, scratch)
+        return pool, config
+
+    whole, _ = build(None)
+    shards = [build(ParallelGroup(rank, size)) for rank in range(size)]
+    g = torch.Generator(device=dev).manual_seed(size)
+    writes = []
+    for L, ratio in enumerate(RATIOS):
+        tiers = [("window", whole.sizes.n_win_slots, 512)]
+        if ratio:
+            tiers.append(("cmp", whole.sizes.cmp_blocks[L] + scratch, 512))
+        if ratio == 4:
+            tiers.append(("idx", whole.sizes.idx_blocks[L] + scratch, 128))
+        for tier, rows, width in tiers:
+            slots = torch.randperm(rows, device=dev, generator=g)[: rows // 3]
+            writes.append((tier, L, slots, torch.randn(len(slots), width, device=dev, generator=g).bfloat16()))
+    store = {"window": "store_window", "cmp": "store_compressed", "idx": "store_indexer"}
+    tensors = {"window": "window_pool", "cmp": "cmp_pool", "idx": "idx_pool"}
+    for pool in (whole, *(shard for shard, _ in shards)):
+        for tier, L, slots, values in writes:
+            getattr(pool, store[tier])(values, L, slots)
+    for tier, L, slots, _ in writes:
+        want = getattr(whole, tensors[tier])[L]
+        local = [getattr(shard, tensors[tier])[L] for shard, _ in shards]
+        assert all(t.shape == (-(-len(want) // size), want.shape[1]) for t in local)
+        stripe = torch.stack(local, dim=1).flatten(0, 1)
+        assert torch.equal(stripe[: len(want)], want) and not stripe[len(want):].any(), (tier, L)
+    for name in ("state_ring", "indexer_state_ring"):
+        for L, ring in enumerate(getattr(whole, name)):
+            if ring is None:
+                assert all(getattr(shard, name)[L] is None for shard, _ in shards)
+                continue
+            slots = torch.arange(ring.n_slots, device=dev)
+            kv_score = torch.randn(ring.n_slots, ring.buffer.shape[1], device=dev, generator=g)
+            for pool in (whole, *(shard for shard, _ in shards)):
+                getattr(pool, name)[L].set(slots, kv_score)
+            pieces = [getattr(shard, name)[L].buffer.unflatten(-1, (-1, ring.head_dim // size)) for shard, _ in shards]
+            assert torch.equal(torch.cat(pieces, dim=-1).flatten(-2), ring.buffer), (name, L)
+    for shard, config in shards:
+        shard.rebuild_from_config(config, 20)
+        assert shard.row_split == config.kv_split.rows
+        assert shard.total_bytes() == dsv4_pool_bytes(shard.sizes, args, scratch)
+        with pytest.raises(ValueError, match="cannot move the rows"):
+            shard.rebuild(replace(shard.sizes, rows=None))
+
+
+@pytest.mark.parametrize("size", [1, 2, 4, 8])
+def test_context_split_budget_prices_what_a_rank_allocates(size):
+    from freetoken.distributed import DistributedInfo
+    from freetoken.kvcache.dsv4.v4_cost_model import (
+        dsv4_auto_cost_model, dsv4_pool_bytes, dsv4_solve_num_pages,
+    )
+
+    args, swa, floor, scratch = _args(), 0.5, 2, 5
+    rows = DistributedInfo(size - 1, size) if size > 1 else None
+
+    def pool_bytes(pages):
+        win = max(floor, -(-round(swa * pages * P) // P))
+        return dsv4_pool_bytes(dsv4_pool_sizes(pages, args, swa, P=P, n_win_pages=win, rows=rows), args, scratch)
+
+    per_page, fixed, _ = dsv4_auto_cost_model(args, swa, floor, P=P, n_scratch=scratch, rows=rows)
+    row_tiers = len(RATIOS) + sum(1 for r in RATIOS if r) + RATIOS.count(4)
+    grown = pool_bytes(80) - pool_bytes(16)
+    assert abs(per_page * 64 - grown) < row_tiers * (64 + 584), (per_page * 64, grown)
+    for pages in range(2, 65):
+        assert pages * per_page + fixed >= pool_bytes(pages), pages
+    budget = pool_bytes(37) + 1000
+    solved = dsv4_solve_num_pages(budget, args, swa, floor, P=P, n_scratch=scratch, rows=rows)
+    assert solved.rows == rows
+    pages = solved.full_token // P
+    assert dsv4_pool_bytes(solved, args, scratch) <= budget < pool_bytes(pages + 1)
+
+
 def test_state_ring_layout_and_dtype():
     pool, sizes, _ = _pool()
     for L, ratio in enumerate(RATIOS):

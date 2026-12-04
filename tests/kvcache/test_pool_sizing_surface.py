@@ -11,6 +11,7 @@ import pytest
 
 from freetoken.attention import AttnType
 from freetoken.kvcache import resolve_pool_class
+from freetoken.kvcache.base import UNSPLIT
 from freetoken.models.config import KVCacheGroupSpec
 
 
@@ -55,7 +56,7 @@ def _generic_config(num_page_override=None):
     mc.linear_attention_group = lambda: None
     return SimpleNamespace(
         model_config=mc, page_size=16, dtype=SimpleNamespace(itemsize=2),
-        tp_info=SimpleNamespace(size=1), cache_type="radix",
+        tp_info=SimpleNamespace(size=1), kv_split=UNSPLIT, cache_type="radix",
         swa_full_tokens_ratio=1.0, swa_num_pages_override=None,
         num_page_override=num_page_override, max_running_req=4, max_seq_len=1024,
     )
@@ -94,6 +95,7 @@ def _dsv4_config(num_page_override=None):
     args = DeepseekV4Args()
     return SimpleNamespace(
         model_config=SimpleNamespace(dsv4_args=args),
+        kv_split=UNSPLIT,
         page_size=args.window_size, max_running_req=2, max_seq_len=4096, cache_type="radix",
         swa_full_tokens_ratio=1.0, swa_num_pages_override=None,
         num_page_override=num_page_override,
@@ -224,7 +226,7 @@ def test_create_kv_pool_builds_the_right_family():
     mc.kv_cache_group_specs = lambda: (_spec("full", AttnType.FULL),)
     config = SimpleNamespace(
         model_config=mc, page_size=1, cache_type="radix", max_running_req=2,
-        swa_full_tokens_ratio=1.0, swa_num_pages_override=None, max_seq_len=64,
+        kv_split=UNSPLIT, swa_full_tokens_ratio=1.0, swa_num_pages_override=None, max_seq_len=64,
     )
     pool = create_kv_pool(config, num_pages=8, device=torch.device("cpu"), dtype=torch.bfloat16)
     assert isinstance(pool, MHAKVCache)
@@ -241,7 +243,7 @@ def test_create_kv_pool_builds_the_right_family():
     mc2.kv_cache_group_specs = lambda: swa_specs
     config2 = SimpleNamespace(
         model_config=mc2, page_size=1, cache_type="swa_radix", max_running_req=2,
-        swa_full_tokens_ratio=0.5, swa_num_pages_override=None, max_seq_len=64,
+        kv_split=UNSPLIT, swa_full_tokens_ratio=0.5, swa_num_pages_override=None, max_seq_len=64,
         max_extend_tokens=64,
     )
     pool2 = create_kv_pool(config2, num_pages=8, device=torch.device("cpu"), dtype=torch.bfloat16)
@@ -265,7 +267,7 @@ def test_linear_state_pool_prices_itself():
     config.linear_state_cache_ratio = 0.5
     config.cache_type = "hybrid_radix"
     config.model_config.linear_attention_group = lambda: group
-    per_req = linear_state_bytes_per_req(group, config.tp_info.size, config.dtype)
+    per_req = linear_state_bytes_per_req(group, config.kv_split, config.dtype)
     assert state_pool_bytes(config) == per_req * _linear_pool_num_slots(config)
     assert state_pool_bytes(config, num_slots=7) == per_req * 7
     # models without a linear group price to zero

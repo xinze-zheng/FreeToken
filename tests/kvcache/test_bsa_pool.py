@@ -8,19 +8,10 @@ import torch
 if not torch.cuda.is_available():  # pragma: no cover
     pytest.skip("CUDA required", allow_module_level=True)
 
+from freetoken.kvcache.base import UNSPLIT
 from freetoken.kvcache.bsa_pool import BSAKVCache
 
 DEV = torch.device("cuda")
-
-
-@pytest.fixture(autouse=True)
-def _tp(monkeypatch):
-    from freetoken.distributed.info import DistributedInfo
-
-    monkeypatch.setattr(
-        "freetoken.kvcache.mha_pool.get_tp_info",
-        lambda: DistributedInfo(rank=0, size=1),
-    )
 
 
 def _pool(num_pages=8, page_size=128):
@@ -34,6 +25,7 @@ def _pool(num_pages=8, page_size=128):
         device=DEV,
         index_head_dim=128,
         num_index_layers=2,
+        split=UNSPLIT,
     )
 
 
@@ -111,6 +103,6 @@ def test_factory_builds_bsa_pool():
             ),
         ),
     )
-    pool = create_kvcache_pool(cfg, num_pages=4, page_size=128, dtype=torch.bfloat16, device=DEV)
+    pool = create_kvcache_pool(cfg, num_pages=4, page_size=128, dtype=torch.bfloat16, device=DEV, split=UNSPLIT)
     assert isinstance(pool, BSAKVCache)
     assert pool.index_k_cache(0).shape == (4 * 128, 128)

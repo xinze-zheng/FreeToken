@@ -310,6 +310,11 @@ class Compressor(BaseOP):
         idx_mod = pos % ratio  # [B]
         score = score + self.ape.index_select(0, idx_mod).view(B, 1, item)
         should = ((pos + 1) % ratio == 0).view(B, 1, 1)
+        ring = self.state_ring
+        split = ring.feature[1] != d
+        if split:
+            kv, score = ring.local(kv), ring.local(score)
+            d, item = ring.feature[1], ring.local_item_size  # this rank's features of each segment
 
         # Read each row's rolling carry block from the PREVIOUS token's page (ks|ss split at item).
         block = self.attn.read_carry_blocks(  # [B, ring_size, 2*item]
@@ -337,6 +342,8 @@ class Compressor(BaseOP):
             self.layer_id, self.tier, window_slots, self.ring_size, torch.cat([ks, ss], dim=-1)
         )
 
+        if split:
+            compressed = self.attn.gather_features(compressed, d)
         compressed = self.norm.forward(compressed)
         freqs_t = self._freqs_cis.index_select(0, (pos + 1 - ratio).clamp_min(0))  # [B, rd//2]
         apply_rotary_emb_decode(compressed[..., -rd:], freqs_t)
@@ -397,11 +404,10 @@ class Indexer(BaseOP):
         self.compressor.reset()
 
     def forward(self, x: torch.Tensor, qr: torch.Tensor, start_pos: int, offset: int, window_slots: torch.Tensor, ti: int = 0):
-        bsz, seqlen, _ = x.size()
+        seqlen = x.size(1)
         freqs_cis = self._freqs_cis[start_pos:start_pos + seqlen]
         ratio = self.compress_ratio
         rd = self.rope_head_dim
-        end_pos = start_pos + seqlen
         q = self.wq_b.forward(qr)
         q = q.unflatten(-1, (self.n_heads, self.head_dim))
         apply_rotary_emb(q[..., -rd:], freqs_cis)
@@ -409,10 +415,8 @@ class Indexer(BaseOP):
         fp4_act_quant_inplace(q, 32)
         self.compressor.forward(x, start_pos, window_slots, ti=ti)  # scatters indexer keys to idx_pool
         weights = self.weights_proj.forward(x) * (self.softmax_scale * self.n_heads ** -0.5)
-        keys = self.attn.indexer_keys(ti, end_pos // ratio, ratio, self.layer_id, bsz)
-        scores = self.attn.indexer_prefill_logits(q, keys, weights)
-        return self.attn.indexer_select_prefill(
-            scores, start_pos=start_pos, seqlen=seqlen, ratio=ratio,
+        return self.attn.indexer_prefill(
+            q, weights, ti=ti, layer_id=self.layer_id, start_pos=start_pos, ratio=ratio,
             topk=self.index_topk, offset=offset,
         )
 
@@ -420,7 +424,7 @@ class Indexer(BaseOP):
         """Carry-aware indexer for re-prefill new tokens [start_pos, end). Runs the indexer's
         compressor extend (writes new idx blocks), scores each new query over compressed indexer
         blocks [0, end//ratio) with a causal mask, returns top-k block indices offset by ``offset``."""
-        bsz, seqlen, _ = x.size()
+        seqlen = x.size(1)
         end = start_pos + seqlen
         freqs_cis = self._freqs_cis[start_pos:end]
         ratio, rd = self.compress_ratio, self.rope_head_dim
@@ -430,10 +434,8 @@ class Indexer(BaseOP):
         fp4_act_quant_inplace(q, 32)
         self.compressor.forward(x, start_pos, window_slots, tail_window_slot=tail_window_slot, ti=ti)  # writes idx_pool
         weights = self.weights_proj.forward(x) * (self.softmax_scale * self.n_heads ** -0.5)
-        keys = self.attn.indexer_keys(ti, end // ratio, ratio, self.layer_id, bsz)
-        scores = self.attn.indexer_prefill_logits(q, keys, weights)
-        return self.attn.indexer_select_prefill(
-            scores, start_pos=start_pos, seqlen=seqlen, ratio=ratio,
+        return self.attn.indexer_prefill(
+            q, weights, ti=ti, layer_id=self.layer_id, start_pos=start_pos, ratio=ratio,
             topk=self.index_topk, offset=offset,
         )
 
@@ -463,11 +465,7 @@ class Indexer(BaseOP):
         # SNAPSHOT (not the live map -> overlap-safe replay) and reads its column bound from
         # ``valid`` in DEVICE memory, so a captured graph scores only the live blocks instead of
         # the staged width. Columns past the bound come back -inf for the top-k.
-        index_score = self.attn.indexer_decode_scores(
-            q.reshape(B, self.n_heads, self.head_dim),
-            weights.reshape(B, self.n_heads),
-            valid, n_stage, ratio, self.layer_id,
-        ).view(B, 1, n_stage)
-        return self.attn.indexer_select_decode(
-            index_score, valid=valid, topk=self.index_topk, offset=offset
+        return self.attn.indexer_decode(
+            q.reshape(B, self.n_heads, self.head_dim), weights.reshape(B, self.n_heads),
+            valid, n_stage, ratio, self.layer_id, topk=self.index_topk, offset=offset,
         )

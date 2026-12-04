@@ -18,18 +18,18 @@ import torch
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 HIDDEN, VOCAB = 64, 128
-KDA_H, KDA_D = 2, 128  # KDA kernels specialize on D=128
+KDA_D = 128  # KDA kernels specialize on D=128
 IDX_H, IDX_D = 16, 64
 LATENT = 32
 DEV = "cuda"
 
 
-def _hf_config():
+def _hf_config(heads: int = 2):
     from freetoken.utils.hf import RawConfigShim
 
     text = {
         "hidden_size": HIDDEN, "intermediate_size": 96, "num_hidden_layers": 2,
-        "num_attention_heads": 2, "vocab_size": VOCAB, "hidden_act": "silu",
+        "num_attention_heads": heads, "vocab_size": VOCAB, "hidden_act": "silu",
         "rms_norm_eps": 1e-5, "max_position_embeddings": 4096,
         "tie_word_embeddings": False,
         "q_lora_rank": 48, "kv_lora_rank": LATENT, "qk_nope_head_dim": 32,
@@ -39,7 +39,7 @@ def _hf_config():
         "index_kpool": 4, "index_kpool_compress": True,
         "index_kpool_always_select_tail": True,
         "linear_attn_config": {
-            "num_heads": KDA_H, "head_dim": KDA_D,
+            "num_heads": heads, "head_dim": KDA_D,
             "short_conv_kernel_size": 4, "gate_lower_bound": -5.0,
         },
         "layer_types": ["linear_attention", "deepseek_sparse_attention"],
@@ -209,3 +209,175 @@ def test_chunked_prefill_consistency(rig):
     err = (chunk_logits.float() - full_logits.float()).abs().max().item()
     scale = full_logits.float().abs().max().item() + 1e-8
     assert err / scale < 3e-2, f"chunked/one-shot divergence: {err} (scale {scale})"
+
+
+def _run_passes(rank, size, rendezvous, out, weights):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from freetoken.attention import context_parallel, dsa as dsa_mod, dsa_indexer_kpool
+    from freetoken.attention.dsa_indexer_kpool import Glm5NextDSABackend
+    from freetoken.distributed import (
+        ParallelGroup,
+        ParallelState,
+        TorchDistributedImpl,
+        destroy_parallel_state,
+        set_parallel_state,
+        set_tp_info,
+        shard_weights,
+    )
+    from freetoken.kvcache.base import UNSPLIT, KVSplit
+    from freetoken.kvcache.dsa_pool import KpoolDSAKVCache
+    from freetoken.kvcache.linear_state_pool import LinearStatePool
+    from freetoken.layers import embedding as emb_mod
+    from freetoken.models.glm5_next import attention as attn_mod, kda as kda_mod, model as model_mod
+    from freetoken.models.glm5_next.config import parse_config, validate_parallel
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=size, timeout=timedelta(seconds=120))
+    cpu_group = dist.new_group(backend="gloo")
+    set_tp_info(rank=rank, size=size)
+    tp = ParallelGroup(rank, size, impl=TorchDistributedImpl(group=None))
+    dcp = None
+    if size > 1:
+        dcp_pg = dist.new_group(ranks=list(range(size)), backend="nccl")
+        dcp = ParallelGroup(rank, size, impl=TorchDistributedImpl(group=dcp_pg, owns_group=True))
+    set_parallel_state(ParallelState(tp=tp, dcp=dcp))
+    config = parse_config(_hf_config(heads=4))
+    if size > 1:
+        validate_parallel(tp, config, dcp=dcp)
+    dsa_indexer_kpool._CONTEXT_PREFILL_BYTES = 16 << 10
+
+    torch.set_default_dtype(torch.bfloat16)
+    torch.set_default_device(DEV)
+    try:
+        model = model_mod.Glm5NextForCausalLM(config)
+    finally:
+        torch.set_default_dtype(torch.float32)
+        torch.set_default_device("cpu")
+    if size == 1:
+        torch.manual_seed(0)
+        full = {}
+        for k, v in model.state_dict().items():
+            t = torch.randn(v.shape, dtype=torch.float32) * 0.05
+            full[k] = t.abs() + 0.5 if k.endswith("norm.weight") or ".o_norm.weight" in k else t
+        torch.save(full, weights)
+    else:
+        full = dict(shard_weights(model, torch.load(weights).items()))
+    dtypes = {k: v.dtype for k, v in model.state_dict().items()}
+    model.load_state_dict({k: v.to(DEV, dtypes[k]) for k, v in full.items()})
+
+    ctx = SimpleNamespace(attn_backend=None, batch=None)
+    for mod in (dsa_mod, kda_mod, attn_mod, model_mod, emb_mod):
+        mod.get_global_ctx = lambda: ctx
+    torch.manual_seed(7)
+    ids = torch.randint(0, VOCAB, (69,)).tolist()
+    results, graphs = {}, []
+    try:
+        for name, context in (("tp", None), ("dcp", dcp), ("dcp-gather", dcp))[: 3 if dcp is not None else 1]:
+            context_parallel.PREFILL_PATH = "gather" if name == "dcp-gather" else "exchange"
+            heads = tp.info if size > 1 else UNSPLIT.heads
+            ctx.kv_cache = KpoolDSAKVCache(
+                latent_dim=LATENT, num_layers=2, num_pages=4, page_size=64, dtype=torch.bfloat16,
+                device=torch.device(DEV), index_head_dim=IDX_D, num_index_layers=1, index_ratio=4, num_req_slots=4,
+                split=KVSplit(heads, rows=context),
+            )
+            ctx.page_table = torch.full((2, 256), -1, dtype=torch.int32, device=DEV)
+            ctx.page_table[0] = torch.arange(256, dtype=torch.int32, device=DEV)
+            ctx.linear_state_pool = LinearStatePool(
+                config.linear_attention_group(), num_slots=4, dtype=torch.bfloat16, device=torch.device(DEV),
+                split=KVSplit(heads),
+            )
+            ctx.attn_backend = backend = Glm5NextDSABackend(config, context=context)
+
+            _batch(ctx, ids[:17], 0, "prefill")
+            first = model.forward().float().cpu()
+            _batch(ctx, ids[17:64], 17, "prefill")
+            prefill = torch.cat((first, model.forward().float().cpu()))
+            kv, linear = ctx.kv_cache, ctx.linear_state_pool
+            state = (linear.conv_states, linear.recurrent_states, kv._kv_buffer, kv._index_k_buffer, kv._tail_k,
+                     kv._tail_gate)
+            saved = [t.clone() for t in state]
+
+            def restore():
+                for t, snapshot in zip(state, saved):
+                    t.copy_(snapshot)
+
+            decode = []
+            for i in range(64, len(ids)):
+                _batch(ctx, ids[i : i + 1], i, "decode")
+                decode.append(model.forward().float().cpu())
+
+            backend.init_capture_graph(max_seq_len=256, bs_list=[1])
+            capture = _batch(ctx, ids[64:65], 64, "decode")
+            capture.padded_size = 1
+            backend.prepare_for_replay(capture)
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    restore()
+                    model.forward()
+            torch.cuda.current_stream().wait_stream(stream)
+            torch.cuda.synchronize()
+            restore()
+            dist.barrier(group=cpu_group)
+            graphs.append(graph := torch.cuda.CUDAGraph())
+            with torch.cuda.graph(graph, stream=stream):
+                captured = model.forward()
+            restore()
+            replayed = []
+            for i in range(64, len(ids)):
+                staged = _batch(ctx, ids[i : i + 1], i, "decode")
+                staged.padded_size = 1
+                backend.prepare_for_replay(staged)
+                for field in ("input_ids", "positions", "out_loc"):
+                    getattr(capture, field).copy_(getattr(staged, field))
+                graph.replay()
+                replayed.append(captured.float().cpu())
+            results[name] = {"prefill": prefill, "decode": torch.cat(decode), "graph_decode": torch.cat(replayed)}
+        if rank == 0:
+            torch.save(results, out)
+        dist.barrier(group=cpu_group)
+    finally:
+        for graph in graphs:
+            graph.reset()
+        destroy_parallel_state()
+        dist.destroy_process_group()
+
+
+def _spawn(size, *args, timeout=600):
+    import time
+
+    import torch.multiprocessing as mp
+
+    procs = mp.spawn(_run_passes, args=(size, *args), nprocs=size, join=False)
+    deadline = time.monotonic() + timeout
+    while not procs.join(timeout=5):
+        if time.monotonic() > deadline:
+            for p in procs.processes:
+                if p.is_alive():
+                    p.kill()
+            pytest.fail(f"{size} ranks did not finish in {timeout} s: a collective hung")
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("size", [
+    pytest.param(n, marks=pytest.mark.skipif(torch.cuda.device_count() < n, reason=f"needs {n} GPUs")) for n in (2, 4)
+])
+def test_split_model_logits_match_one_gpu(tmp_path, size):
+    weights = str(tmp_path / "weights.pt")
+    _spawn(1, f"file://{tmp_path}/rendezvous-1", str(tmp_path / "one.pt"), weights)
+    _spawn(size, f"file://{tmp_path}/rendezvous-{size}", str(tmp_path / "split.pt"), weights)
+    ref = torch.load(tmp_path / "one.pt")["tp"]
+    torch.testing.assert_close(ref["graph_decode"], ref["decode"], atol=0, rtol=0)
+    split = torch.load(tmp_path / "split.pt")
+    torch.testing.assert_close(split["dcp-gather"]["prefill"], split["tp"]["prefill"], atol=0, rtol=0)
+    for name, got in split.items():
+        torch.testing.assert_close(got["graph_decode"], got["decode"], atol=0, rtol=0)
+        for phase in ("prefill", "decode"):
+            err = (got[phase] - ref[phase]).abs().max().item()
+            scale = ref[phase].abs().max().item()
+            assert err / scale < 3e-2, f"{name} {size}: {phase} logits {err} off one GPU's (scale {scale})"
+            picked = ref[phase].gather(-1, got[phase].argmax(-1, keepdim=True)).squeeze(-1)
+            assert torch.equal(picked, ref[phase].amax(-1)), f"{name} {size}: {phase} picks a token one GPU does not"

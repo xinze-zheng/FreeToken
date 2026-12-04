@@ -57,6 +57,9 @@ class SpyImpl(DistributedImpl):
     scale: float = 1.0
     reduce_calls: list[torch.Tensor] = field(default_factory=list)
     gather_calls: list[torch.Tensor] = field(default_factory=list)
+    gather_into_calls: int = 0
+    reduce_scatter_calls: int = 0
+    destroyed: bool = False
 
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
         self.reduce_calls.append(x.clone())
@@ -65,6 +68,19 @@ class SpyImpl(DistributedImpl):
     def all_gather(self, x: torch.Tensor) -> torch.Tensor:
         self.gather_calls.append(x.clone())
         return x.repeat(self.size, *([1] * (x.dim() - 1)))
+
+    def all_gather_into(self, out: torch.Tensor, x: torch.Tensor, *, async_op: bool = False):
+        self.gather_into_calls += 1
+        out.copy_(x.repeat(self.size, *([1] * (x.dim() - 1))).view_as(out))
+        return None
+
+    def reduce_scatter_into(self, out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        self.reduce_scatter_calls += 1
+        out.copy_(x.view(self.size, *out.shape)[0])
+        return out
+
+    def destroy(self) -> None:
+        self.destroyed = True
 
 
 def test_parallel_group_single_and_bind_semantics():
@@ -375,3 +391,94 @@ def test_register_validate_parallel_legacy_and_validators(tmp_path):
     )
     with pytest.raises(ValueError, match="bf16 dense weights"):
         validate_parallel(glm_cfg, tp2, model_path=str(ckpt))
+
+
+def test_dcp_parallel_group_lifecycle_and_validators():
+    from freetoken.distributed import ParallelState, destroy_parallel_state, set_parallel_state
+    from freetoken.models.config import FullAttentionGroupConfig, ModelConfig, RotaryConfig
+    from freetoken.models.deepseek_v4.args import DeepseekV4Args
+    from freetoken.models.deepseek_v4.attention import Attention as DSV4Attention
+    from freetoken.models.deepseek_v4.config import DSV4VisionConfig, model_config_from_args
+    from freetoken.models.glm5_next.args import Glm5NextArgs
+
+    tp_impl, dcp_impl = SpyImpl(size=2), SpyImpl(size=2)
+    tp = ParallelGroup(0, 2, impl=tp_impl)
+    dcp = ParallelGroup(0, 2, impl=dcp_impl)
+    x = torch.arange(6, dtype=torch.float32).view(3, 2)
+    out = torch.empty(6, 2)
+    dcp.all_gather_into(out, x)
+    assert dcp_impl.gather_into_calls == 1 and torch.equal(out[:3], x) and torch.equal(out[3:], x)
+    rs_out = torch.empty(3, 2)
+    dcp.reduce_scatter_into(rs_out, out)
+    assert dcp_impl.reduce_scatter_calls == 1 and torch.equal(rs_out, x)
+
+    # destroy_parallel_state closes dcp (calling destroy()) and tp
+    set_parallel_state(ParallelState(tp=tp, dcp=dcp))
+    assert get_parallel().dcp is dcp
+    destroy_parallel_state()
+    assert dcp_impl.destroyed and tp_impl.destroyed and not dcp.is_bound and not tp.is_bound
+
+    # DSV4: attn_sink stays whole under DCP (not in shard_specs) and shards without DCP
+    dsv4_args = DeepseekV4Args(
+        dim=256, n_layers=1, n_heads=8, head_dim=128, rope_head_dim=64, q_lora_rank=64, o_groups=4,
+        o_lora_rank=128, moe_inter_dim=512, vocab_size=64, compress_ratios=(0,), n_routed_experts=4,
+        n_activated_experts=2, index_n_heads=4, index_head_dim=64, index_topk=16, window_size=128,
+        max_seq_len=512, original_seq_len=256, hc_mult=4, hc_sinkhorn_iters=5,
+    )
+    dsv4_cfg = model_config_from_args(dsv4_args, max_position=512)
+    tp2, dcp2 = ParallelGroup(1, 2), ParallelGroup(1, 2)
+    assert validate_parallel(dsv4_cfg, tp2, dcp=dcp2) is True
+    with parallel_state(tp=tp2), torch.device("meta"):
+        attn_tp = DSV4Attention(0, dsv4_args)
+    assert attn_tp.attn_sink.shape == (4,) and "attn_sink" in collect_shard_specs(attn_tp)
+    with parallel_state(tp=tp2, dcp=dcp2), torch.device("meta"):
+        attn_dcp = DSV4Attention(0, dsv4_args)
+    assert attn_dcp.attn_sink.shape == (8,) and "attn_sink" not in collect_shard_specs(attn_dcp)
+
+    # DSV4 multimodal refuses DCP
+    vc = DSV4VisionConfig(1, 64, 4, 128, 14, 10000.0, 2, 16, 196, 2, 256)
+    mm_cfg = model_config_from_args(dsv4_args, max_position=512, vision_config=vc)
+    with pytest.raises(ValueError, match="image KV"):
+        validate_parallel(mm_cfg, tp2, dcp=dcp2)
+
+    # Non-DCP family refuses DCP
+    with pytest.raises(ValueError, match="does not split its KV by context"):
+        validate_parallel(SimpleNamespace(architectures=["Qwen3ForCausalLM"]), tp2, dcp=dcp2)
+
+    # GLM-5.3 validates kpool indexer and KPOOL_PAGE_SIZE divisibility under DCP
+    rc = RotaryConfig(head_dim=64, rotary_dim=0, max_position=128, base=1e4, scaling=None)
+    glm_args = Glm5NextArgs(
+        hidden_size=128, num_heads=8, q_lora_rank=64, kv_lora_rank=64, qk_nope_head_dim=64, qk_rope_head_dim=0,
+        v_head_dim=64, mla_nope=True, norm_eps=1e-6, max_position=128,
+        index_n_heads=4, index_head_dim=64, index_topk=32, indexer_types=("kpool",), indexer_rope_interleave=False,
+        index_kpool=4, index_kpool_compress=True, index_kpool_always_select_tail=True,
+        linear_num_heads=8, linear_head_dim=128, linear_conv_kernel_dim=4, linear_lower_bound=-5.0,
+        layer_types=("indexed_attention",), mlp_layer_types=("dense",),
+        mhc=False, mhc_num_residual_streams=1, hc_eps=1e-6, mhc_sinkhorn_iterations=1, mhc_tau=1.0,
+        mhc_post_mult_value=2.0, mhc_no_norm_weight=False, swiglu_limit=10.0, rope_theta=10000.0,
+    )
+    glm_kpool = ModelConfig(
+        num_layers=1, num_qo_heads=8, num_kv_heads=1, head_dim=64, hidden_size=128, vocab_size=64,
+        intermediate_size=128, hidden_act="silu", rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rotary_config=rc, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=64,
+        norm_topk_prob=True, model_type="glm5_next", architectures=["Glm5NextForCausalLM"],
+        n_shared_experts=1, glm5_args=glm_args,
+        attention_groups=(FullAttentionGroupConfig(
+            name="full", layer_ids=(0,), num_kv_heads=1, head_dim=64, rotary_config=rc, mla=True,
+            index_head_dim=64, num_index_layers=1, index_ratio=4,
+        ),),
+    )
+    assert validate_parallel(glm_kpool, tp2, dcp=dcp2) is True
+    glm_dense = ModelConfig(
+        num_layers=1, num_qo_heads=8, num_kv_heads=1, head_dim=64, hidden_size=128, vocab_size=64,
+        intermediate_size=128, hidden_act="silu", rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rotary_config=rc, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=64,
+        norm_topk_prob=True, model_type="glm5_next", architectures=["Glm5NextForCausalLM"],
+        n_shared_experts=1, glm5_args=glm_args,
+        attention_groups=(FullAttentionGroupConfig(
+            name="full", layer_ids=(0,), num_kv_heads=1, head_dim=64, rotary_config=rc, mla=True,
+            index_head_dim=0, num_index_layers=0, index_ratio=1,
+        ),),
+    )
+    with pytest.raises(ValueError, match="kpool DSA indexer"):
+        validate_parallel(glm_dense, tp2, dcp=dcp2)

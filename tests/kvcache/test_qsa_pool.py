@@ -15,7 +15,7 @@ import pytest
 import torch
 
 from freetoken.attention import AttnType
-from freetoken.kvcache.base import spec_kv_bytes_per_token
+from freetoken.kvcache.base import UNSPLIT, spec_kv_bytes_per_token
 from freetoken.kvcache.qsa_pool import QSAKVCache
 from freetoken.models.config import KVCacheGroupSpec
 
@@ -25,16 +25,6 @@ DEV = torch.device("cpu")
 FULL_LAYER_IDS = tuple(range(3, 48, 4))
 REAL_KV_BYTES = 2 * 256 * 2 * 2 * 12
 REAL_INDEX_BYTES = 128 * 12 * 2 // 4
-
-
-@pytest.fixture(autouse=True)
-def _tp(monkeypatch):
-    from freetoken.distributed.info import DistributedInfo
-
-    monkeypatch.setattr(
-        "freetoken.kvcache.mha_pool.get_tp_info",
-        lambda: DistributedInfo(rank=0, size=1),
-    )
 
 
 def _pool(num_pages=4, page_size=64, index_ratio=4, num_req_slots=4, ring_capacity=None):
@@ -52,6 +42,7 @@ def _pool(num_pages=4, page_size=64, index_ratio=4, num_req_slots=4, ring_capaci
         num_req_slots=num_req_slots,
         ring_capacity=ring_capacity,
         layer_ids=(1, 3, 5, 7),
+        split=UNSPLIT,
     )
 
 
@@ -78,6 +69,7 @@ def _config(spec, *, page_size=64, max_running_req=3):
         page_size=page_size,
         dtype=torch.bfloat16,
         tp_info=SimpleNamespace(size=1),
+        kv_split=UNSPLIT,
         max_running_req=max_running_req,
     )
 
@@ -209,7 +201,7 @@ def test_resolve_pool_class_and_factory():
     assert resolve_pool_class(mc) is QSAKVCache
 
     pool = create_kvcache_pool(
-        mc, num_pages=4, page_size=64, dtype=torch.bfloat16, device=DEV, num_req_slots=4
+        mc, num_pages=4, page_size=64, dtype=torch.bfloat16, device=DEV, num_req_slots=4, split=UNSPLIT
     )
     assert isinstance(pool, QSAKVCache)
     assert pool._kv_buffer.shape[1] == 4  # not the model's 8 layers

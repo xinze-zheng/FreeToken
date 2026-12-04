@@ -11,15 +11,6 @@ import pytest
 import torch
 
 
-def _patch_tp(monkeypatch) -> None:
-    from freetoken.distributed.info import DistributedInfo
-
-    monkeypatch.setattr(
-        "freetoken.kvcache.hybrid_swa_pool.get_tp_info",
-        lambda: DistributedInfo(rank=0, size=1),
-    )
-
-
 def _specs():
     from freetoken.models.config import KVCacheGroupSpec
 
@@ -30,6 +21,7 @@ def _specs():
 
 
 def _paged_pool(num_full=16, num_swa=8):
+    from freetoken.kvcache.base import UNSPLIT
     from freetoken.kvcache.hybrid_swa_pool import HybridSWAKVCache
 
     return HybridSWAKVCache(
@@ -40,6 +32,7 @@ def _paged_pool(num_full=16, num_swa=8):
         dtype=torch.bfloat16,
         device=torch.device("cpu"),
         num_swa_tokens=num_swa,
+        split=UNSPLIT,
     )
 
 
@@ -48,8 +41,7 @@ def _allocated_mask(pool) -> torch.Tensor:
     return pool.full_to_swa_index_mapping[: pool.full_num_tokens] > 0
 
 
-def test_construction_mapping_and_freelist(monkeypatch):
-    _patch_tp(monkeypatch)
+def test_construction_mapping_and_freelist():
     pool = _paged_pool(num_full=16, num_swa=8)
 
     assert pool.swa_paged
@@ -62,8 +54,7 @@ def test_construction_mapping_and_freelist(monkeypatch):
     assert pool.swa_available_size() == 7
 
 
-def test_alloc_swa_writes_mapping_and_translate_reads_it(monkeypatch):
-    _patch_tp(monkeypatch)
+def test_alloc_swa_writes_mapping_and_translate_reads_it():
     pool = _paged_pool(num_full=16, num_swa=8)
 
     full = torch.tensor([0, 3, 5], dtype=torch.int32)
@@ -82,8 +73,7 @@ def test_alloc_swa_writes_mapping_and_translate_reads_it(monkeypatch):
     assert pool.swa_available_size() + int(_allocated_mask(pool).sum()) == 7
 
 
-def test_free_swa_is_idempotent_over_sentinel(monkeypatch):
-    _patch_tp(monkeypatch)
+def test_free_swa_is_idempotent_over_sentinel():
     pool = _paged_pool(num_full=16, num_swa=8)
 
     full = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
@@ -101,8 +91,7 @@ def test_free_swa_is_idempotent_over_sentinel(monkeypatch):
     assert pool.swa_available_size() + int(_allocated_mask(pool).sum()) == 7
 
 
-def test_free_then_realloc_reuses_slots_no_leak(monkeypatch):
-    _patch_tp(monkeypatch)
+def test_free_then_realloc_reuses_slots_no_leak():
     pool = _paged_pool(num_full=16, num_swa=8)
 
     pool.alloc_swa(torch.arange(7, dtype=torch.int32))  # exhaust all 7 allocatable
@@ -115,15 +104,13 @@ def test_free_then_realloc_reuses_slots_no_leak(monkeypatch):
     assert pool.swa_available_size() == 0
 
 
-def test_alloc_swa_exhaustion_raises(monkeypatch):
-    _patch_tp(monkeypatch)
+def test_alloc_swa_exhaustion_raises():
     pool = _paged_pool(num_full=16, num_swa=8)
     with pytest.raises(RuntimeError, match="SWA pool exhausted"):
         pool.alloc_swa(torch.arange(8, dtype=torch.int32))  # only 7 allocatable
 
 
-def test_rebuild_resets_mapping_and_freelist(monkeypatch):
-    _patch_tp(monkeypatch)
+def test_rebuild_resets_mapping_and_freelist():
     pool = _paged_pool(num_full=16, num_swa=8)
     pool.alloc_swa(torch.tensor([0, 1, 2], dtype=torch.int32))
     assert pool.swa_available_size() == 4

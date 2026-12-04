@@ -194,15 +194,16 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
     # ----- attention ------------------------------------------------------------------
     def _attend(
         self, q_cat: torch.Tensor, layer_id: int, sel: torch.Tensor, cnt: torch.Tensor,
-        out: torch.Tensor | None = None,
+        out: torch.Tensor | None = None, rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Gathered-KV MLA over latent rows: q [b, m, H, 576] -> [b, m, H, 512].
         ``q_cat`` keeps its strides (a transposed bmm output needs no copy) and
-        ``out`` receives the result in place."""
+        ``out`` receives the result in place. ``rows`` replaces the layer's bf16
+        pool rows that ``sel`` indexes (a context split gathers them)."""
         from freetoken.kernel.triton.glm_dsa_sparse import glm_dsa_sparse_attn
 
         return glm_dsa_sparse_attn(
-            q_cat, self.kvcache.latent_rows(layer_id), sel, self.sm_scale,
+            q_cat, self.kvcache.latent_rows(layer_id) if rows is None else rows, sel, self.sm_scale,
             counts=cnt, d_v=self.kv_lora_rank, out=out,
             kv_format=self.kvcache.kv_format, scale=self.kvcache.latent_scale(layer_id),
         )

@@ -3,10 +3,8 @@ from __future__ import annotations
 from typing import ClassVar, Sequence
 
 import torch
-from freetoken.distributed import get_tp_info
-from freetoken.utils import div_even
 
-from .base import BaseKVCachePool
+from .base import UNSPLIT, BaseKVCachePool, KVSplit
 from .format import NONE, ROW_SCALE_FORMATS, KVFormat
 
 
@@ -36,9 +34,9 @@ class MHAKVCache(BaseKVCachePool):
         device: torch.device,
         layer_ids: Sequence[int] | None = None,
         kv_format: KVFormat = NONE,
+        split: KVSplit = UNSPLIT,
     ) -> None:
-        tp_info = get_tp_info()
-        local_kv_heads = div_even(num_kv_heads, tp_info.size, allow_replicate=True)
+        local_kv_heads = split.local_heads(num_kv_heads)
         self._num_layers = num_layers
         self.kv_format = kv_format
         self._dtype = dtype
