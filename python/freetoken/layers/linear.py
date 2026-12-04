@@ -15,7 +15,7 @@ def _register_linear_shards(
     layer: BaseOP,
     axis: int,
     group: ParallelGroup,
-    segments: tuple[tuple[int, bool], ...] | None = None,
+    segments: tuple[tuple[int, object], ...] | None = None,
 ) -> None:
     """Attach ShardSpecs for every sharded tensor created by ``layer.quant_method``."""
     from freetoken.distributed.plan import AxisShard, SegmentedShard, ShardSpec
@@ -185,6 +185,7 @@ class LinearQKVMerged(_LinearTPImpl):
         num_kv_heads: int,
         has_bias: bool,
         *,
+        q_mult: int = 1,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
         group: ParallelGroup | None = None,
@@ -194,15 +195,25 @@ class LinearQKVMerged(_LinearTPImpl):
         local_num_qo = div_even(num_qo_heads, group.size)
         local_num_kv = div_even(num_kv_heads, group.size, allow_replicate=True)
         full_isize = hidden_size
-        full_osize = (num_qo_heads + 2 * num_kv_heads) * head_dim
+        full_osize = (num_qo_heads * q_mult + 2 * num_kv_heads) * head_dim
         local_isize = hidden_size
-        local_osize = (local_num_qo + 2 * local_num_kv) * head_dim
+        local_osize = (local_num_qo * q_mult + 2 * local_num_kv) * head_dim
         self._group = group
         super().__init__(
             full_isize, full_osize, local_isize, local_osize, has_bias,
-            output_sizes=[local_num_qo * head_dim, local_num_kv * head_dim, local_num_kv * head_dim],
+            output_sizes=[local_num_qo * head_dim * q_mult, local_num_kv * head_dim, local_num_kv * head_dim],
             quant_config=quant_config, prefix=prefix,
         )
+        if group.size > 1:
+            from freetoken.distributed.plan import HeadShard
+
+            kv = (num_kv_heads * head_dim, HeadShard(0, num_kv_heads))
+            _register_linear_shards(
+                self,
+                axis=0,
+                group=group,
+                segments=((num_qo_heads * head_dim * q_mult, True), kv, kv),
+            )
 
 
 class LinearOProj(_LinearTPImpl):
