@@ -20,10 +20,20 @@ class DistributedImpl(ABC):
     @abstractmethod
     def all_gather(self, x: torch.Tensor) -> torch.Tensor: ...
 
+    def all_gather_into(self, out: torch.Tensor, x: torch.Tensor, *, async_op: bool = False):
+        raise NotImplementedError(f"{type(self).__name__} does not implement all_gather_into")
+
+    def reduce_scatter_into(self, out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError(f"{type(self).__name__} does not implement reduce_scatter_into")
+
+    def destroy(self) -> None:
+        """Release resources owned by this communicator (e.g. a dedicated torch.distributed ProcessGroup)."""
+
 
 @dataclass
 class TorchDistributedImpl(DistributedImpl):
     group: dist.ProcessGroup | None = None
+    owns_group: bool = False
 
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
         tp_size = dist.get_world_size(self.group)
@@ -41,6 +51,18 @@ class TorchDistributedImpl(DistributedImpl):
         out = torch.empty(shape, dtype=x.dtype, device=x.device)
         dist.all_gather_into_tensor(out, x, group=self.group)
         return out
+
+    def all_gather_into(self, out: torch.Tensor, x: torch.Tensor, *, async_op: bool = False):
+        return dist.all_gather_into_tensor(out, x, group=self.group, async_op=async_op)
+
+    def reduce_scatter_into(self, out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        dist.reduce_scatter_tensor(out, x, group=self.group)
+        return out
+
+    def destroy(self) -> None:
+        if self.owns_group and self.group is not None:
+            dist.destroy_process_group(self.group)
+            self.group = None
 
 
 @dataclass

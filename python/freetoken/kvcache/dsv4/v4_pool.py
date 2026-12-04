@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import torch
 
+from freetoken.distributed import DistributedInfo
 from freetoken.utils import init_logger
 
 from ..format import FP8_DS_MLA
@@ -28,6 +29,7 @@ from .v4_cost_model import (
     IDX_FMT,
     KV_FMT,
     DSV4PoolSizes,
+    _local_rows,
     dsv4_kv_unit_bytes,
     dsv4_window_unit_bytes,
     ring_size_for_ratio,
@@ -109,9 +111,17 @@ class DSV4PagedKVCache(WindowTierPagedPool):
         if not hasattr(self, "full_loc_map"):
             self.full_loc_map: torch.Tensor | None = None
 
+        dcp = sizes.dcp
+        for width in (self.head_dim, self.index_head_dim):
+            if width % dcp:
+                raise ValueError(f"a {width}-wide compress state does not split into {dcp} feature slices (--enable-dcp)")
+
+        def feature(width: int) -> tuple[int, int] | None:
+            return None if sizes.rows is None else (sizes.rows.rank * width // dcp, width // dcp)
+
         # Window KV: every layer.
         self.window_pool: list[torch.Tensor] = [
-            torch.zeros(sizes.n_win_slots, kv_bytes, device=device, dtype=torch.uint8)
+            torch.zeros(_local_rows(sizes.n_win_slots, dcp), kv_bytes, device=device, dtype=torch.uint8)
             for _ in range(self._n_layers)
         ]
 
@@ -137,14 +147,14 @@ class DSV4PagedKVCache(WindowTierPagedPool):
             self.cmp_scratch_base.append(sizes.cmp_blocks[L])
             self.cmp_pool.append(
                 torch.zeros(
-                    sizes.cmp_blocks[L] + self.n_scratch, kv_bytes, device=device, dtype=torch.uint8
+                    _local_rows(sizes.cmp_blocks[L] + self.n_scratch, dcp), kv_bytes, device=device, dtype=torch.uint8
                 )
             )
             if ratio == 4:
                 self.idx_scratch_base.append(sizes.idx_blocks[L])
                 self.idx_pool.append(
                     torch.zeros(
-                        sizes.idx_blocks[L] + self.n_scratch,
+                        _local_rows(sizes.idx_blocks[L] + self.n_scratch, dcp),
                         idx_bytes,
                         device=device,
                         dtype=torch.uint8,
@@ -158,6 +168,7 @@ class DSV4PagedKVCache(WindowTierPagedPool):
                         overlap=True,
                         head_dim=self.index_head_dim,
                         device=device,
+                        feature=feature(self.index_head_dim),
                     )
                 )
             else:
@@ -172,20 +183,27 @@ class DSV4PagedKVCache(WindowTierPagedPool):
                     overlap=(ratio == 4),
                     head_dim=self.head_dim,
                     device=device,
+                    feature=feature(self.head_dim),
                 )
             )
+
+    @property
+    def row_split(self) -> DistributedInfo | None:
+        """The ranks the window / compressed / indexer rows split over by context; None keeps every row."""
+        return self.sizes.rows
 
     # ----- engine-facing rebuild surface -----
     @classmethod
     def kv_cost(cls, config) -> tuple[int, int, int, int]:
-        from .v4_cost_model import _dsv4_swa_ratio, _dsv4_window_floor_pages
+        from .v4_cost_model import _dsv4_rows, _dsv4_swa_ratio, _dsv4_window_floor_pages
         from .v4_cost_model import dsv4_auto_cost_model
 
         dsv4_args = config.model_config.dsv4_args
         P = dsv4_args.window_size
         floor = _dsv4_window_floor_pages(config, P)
         per_page, fixed, min_reserve_tokens = dsv4_auto_cost_model(
-            dsv4_args, _dsv4_swa_ratio(config), floor, P=P, n_scratch=config.max_running_req + 1
+            dsv4_args, _dsv4_swa_ratio(config), floor, P=P, n_scratch=config.max_running_req + 1,
+            rows=_dsv4_rows(config),
         )
         return per_page, fixed, config.page_size, min_reserve_tokens
 
@@ -198,7 +216,7 @@ class DSV4PagedKVCache(WindowTierPagedPool):
         # graceful config error, not a late OOM.
         from freetoken.utils import mem_GB
 
-        from .v4_cost_model import _dsv4_pool_sizes, _dsv4_swa_ratio, _dsv4_window_floor_pages
+        from .v4_cost_model import _dsv4_pool_sizes, _dsv4_rows, _dsv4_swa_ratio, _dsv4_window_floor_pages
         from .v4_cost_model import dsv4_pool_bytes, dsv4_solve_num_pages
 
         dsv4_args = config.model_config.dsv4_args
@@ -208,7 +226,7 @@ class DSV4PagedKVCache(WindowTierPagedPool):
             sizes = dsv4_solve_num_pages(
                 available_memory, dsv4_args, _dsv4_swa_ratio(config),
                 floor_win_pages=_dsv4_window_floor_pages(config, P), P=P,
-                n_scratch=config.max_running_req + 1,
+                n_scratch=config.max_running_req + 1, rows=_dsv4_rows(config),
             )
             # The solver fits PHYSICAL pages to memory; one is the dummy page, so the
             # usable (advertised) count is one less.
@@ -305,7 +323,13 @@ class DSV4PagedKVCache(WindowTierPagedPool):
     def unit_bytes(self) -> tuple[int, int]:
         # No measurable flat buffer (owned paged pool): the full (cmp/idx + mapping) and window
         # (sliding KV + state rings) per-token costs come from the per-tier cost model.
-        return dsv4_kv_unit_bytes(self.args, self.P), dsv4_window_unit_bytes(self.args, self.P)
+        dcp = self.sizes.dcp
+        return dsv4_kv_unit_bytes(self.args, self.P, dcp=dcp), dsv4_window_unit_bytes(self.args, self.P, dcp=dcp)
+
+    def rebuild(self, sizes) -> None:
+        if sizes.rows != self.sizes.rows:
+            raise ValueError(f"a KV rebuild cannot move the rows split over {self.sizes.rows} to {sizes.rows}")
+        super().rebuild(sizes)
 
     def _drop_buffers(self) -> None:
         self.window_pool = self.cmp_pool = self.idx_pool = None
@@ -326,24 +350,30 @@ class DSV4PagedKVCache(WindowTierPagedPool):
         ring.set(state_loc, kv_score)
 
     # ----- specialized writes (quantize + scatter) -----
+    def _local_row_ids(self, rows: torch.Tensor) -> torch.Tensor:
+        split = self.sizes.rows
+        if split is None:
+            return rows
+        return torch.where((rows >= 0) & (rows % split.size == split.rank), rows // split.size, -1)
+
     def store_window(self, k: torch.Tensor, layer_id: int, window_slot: torch.Tensor) -> None:
         from freetoken.kernel.triton.dsv4.pack import pack_rows
 
-        pack_rows(k, self.kv_fmt, pool=self.window_pool[layer_id], row_ids=window_slot)
+        pack_rows(k, self.kv_fmt, pool=self.window_pool[layer_id], row_ids=self._local_row_ids(window_slot))
 
     def store_compressed(self, kv: torch.Tensor, layer_id: int, cmp_slot: torch.Tensor) -> None:
         from freetoken.kernel.triton.dsv4.pack import pack_rows
 
         pool = self.cmp_pool[layer_id]
         assert pool is not None, f"layer {layer_id} (ratio 0) has no compressed pool"
-        pack_rows(kv, self.kv_fmt, pool=pool, row_ids=cmp_slot)
+        pack_rows(kv, self.kv_fmt, pool=pool, row_ids=self._local_row_ids(cmp_slot))
 
     def store_indexer(self, k: torch.Tensor, layer_id: int, idx_slot: torch.Tensor) -> None:
         from freetoken.kernel.triton.dsv4.pack import pack_rows
 
         pool = self.idx_pool[layer_id]
         assert pool is not None, f"layer {layer_id} has no indexer pool (only ratio-4)"
-        pack_rows(k, self.idx_fmt, pool=pool, row_ids=idx_slot)
+        pack_rows(k, self.idx_fmt, pool=pool, row_ids=self._local_row_ids(idx_slot))
 
     # ----- reads (gather + dequantize) -----
     def read_indexer(self, layer_id: int, idx_slot: torch.Tensor) -> torch.Tensor:

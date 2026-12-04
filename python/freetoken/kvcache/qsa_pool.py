@@ -27,6 +27,7 @@ from typing import Sequence
 
 import torch
 
+from .base import UNSPLIT, KVSplit
 from .format import NONE, KVFormat
 from .mha_pool import MHAKVCache
 
@@ -68,6 +69,7 @@ class QSAKVCache(MHAKVCache):
         layer_ids: Sequence[int] | None = None,
         mrope: bool = False,
         kv_format: KVFormat = NONE,
+        split: KVSplit = UNSPLIT,
     ) -> None:
         if index_ratio < 1 or page_size % index_ratio != 0:
             # slot // index_ratio only names one group when a group never straddles a page.
@@ -105,6 +107,7 @@ class QSAKVCache(MHAKVCache):
             device=device,
             layer_ids=layer_ids,
             kv_format=kv_format,
+            split=split,
         )
         self._zero_kv_slabs()
         self._alloc_index_tiers(num_pages)

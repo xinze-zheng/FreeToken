@@ -87,30 +87,42 @@ class CompressStateRing:
         head_dim: int,
         device: torch.device,
         dtype: torch.dtype = torch.float32,
+        feature: tuple[int, int] | None = None,
     ) -> None:
         self.ring_size = ring_size
         self.head_dim = head_dim
         self._item_size = (1 + int(overlap)) * head_dim  # width of kv (== width of score)
-        last_dim = 2 * self._item_size
-        self.buffer = torch.zeros((n_slots + 1, last_dim), dtype=dtype, device=device)
+        self.feature = (0, head_dim) if feature is None else feature
+        start, width = self.feature
+        if not (0 <= start and 0 < width and start + width <= head_dim):
+            raise ValueError(f"features [{start}, {start + width}) are not inside a {head_dim}-wide segment")
+        self.local_item_size = (1 + int(overlap)) * width
+        self.buffer = torch.zeros((n_slots + 1, 2 * self.local_item_size), dtype=dtype, device=device)
         self.n_slots = n_slots
         self._clear_scratch()
 
     def _clear_scratch(self) -> None:
-        self.buffer[-1, : self._item_size].zero_()
-        self.buffer[-1, self._item_size :].fill_(float("-inf"))
+        self.buffer[-1, : self.local_item_size].zero_()
+        self.buffer[-1, self.local_item_size :].fill_(float("-inf"))
 
     @property
     def item_size(self) -> int:
         return self._item_size
+
+    def local(self, rows: torch.Tensor) -> torch.Tensor:
+        """This ring's features of ``rows``, whose last dim is whole ``head_dim`` segments."""
+        start, width = self.feature
+        if width == self.head_dim:
+            return rows
+        return rows.unflatten(-1, (-1, self.head_dim))[..., start : start + width].flatten(-2)
 
     def get(self, state_loc: torch.Tensor) -> torch.Tensor:
         """Gather ``kv_score`` rows at ``state_loc`` (``-1`` -> scratch row)."""
         return self.buffer[state_loc]
 
     def set(self, state_loc: torch.Tensor, kv_score: torch.Tensor) -> None:
-        """Scatter ``kv_score`` rows to ``state_loc`` then re-clear the scratch row."""
-        self.buffer[state_loc] = kv_score
+        """Scatter whole ``kv_score`` rows to ``state_loc`` then re-clear the scratch row."""
+        self.buffer[state_loc] = self.local(kv_score)
         self._clear_scratch()
 
     def get_blocks(self, page_base: torch.Tensor) -> torch.Tensor:

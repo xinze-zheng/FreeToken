@@ -4,10 +4,10 @@ import math
 from typing import List
 
 import torch
-from freetoken.distributed import get_tp_info
 from freetoken.env import ENV
 from freetoken.models.config import LinearGatedDeltaGroupConfig, SlotStateSpec, SlotVerify
-from freetoken.utils import div_even
+
+from .base import UNSPLIT, KVSplit, config_kv_split
 
 _SSM_DTYPES = {
     "float32": torch.float32,
@@ -22,12 +22,12 @@ def ssm_state_dtype() -> torch.dtype:
 
 
 def _linear_local_dims(
-    group: LinearGatedDeltaGroupConfig, tp_size: int
+    group: LinearGatedDeltaGroupConfig, split: KVSplit
 ) -> tuple[int, int, int, int]:
-    """TP-local ``(n_layers, conv_dim, v_heads, k_heads)`` for the GDN state tensors -- the single
+    """This rank's ``(n_layers, conv_dim, v_heads, k_heads)`` for the GDN state tensors -- the single
     source of the sharding math shared by the pool allocation and the byte estimate."""
-    local_k_heads = div_even(group.num_key_heads, tp_size, allow_replicate=True)
-    local_v_heads = div_even(group.num_value_heads, tp_size, allow_replicate=True)
+    local_k_heads = split.local_heads(group.num_key_heads)
+    local_v_heads = split.local_heads(group.num_value_heads)
     local_conv_dim = 2 * local_k_heads * group.key_head_dim + local_v_heads * group.value_head_dim
     return len(group.layer_ids), local_conv_dim, local_v_heads, local_k_heads
 
@@ -51,18 +51,15 @@ class LinearStatePool:
         num_slots: int,
         dtype: torch.dtype,
         device: torch.device,
-        tp_size: int | None = None,
+        split: KVSplit = UNSPLIT,
         slot_states: tuple[SlotStateSpec, ...] = (),
     ) -> None:
-        if tp_size is None:
-            tp_size = get_tp_info().size
-
         self._group = group
         self._num_slots = num_slots
         self._device = device
         self._conv_dtype = dtype
 
-        n_layers, local_conv_dim, local_v_heads, self._local_k_heads = _linear_local_dims(group, tp_size)
+        n_layers, local_conv_dim, local_v_heads, self._local_k_heads = _linear_local_dims(group, split)
 
         # conv left-context: the last (kernel-1) timesteps of the conv input stream.
         self.conv_states = torch.zeros(
@@ -306,13 +303,13 @@ class LinearVerifyScratch:
 
 def linear_state_bytes_per_req(
     group: LinearGatedDeltaGroupConfig,
-    tp_size: int,
+    split: KVSplit,
     dtype: torch.dtype,
     slot_states: tuple[SlotStateSpec, ...] = (),
 ) -> int:
-    """Linear-state bytes for one request across all linear layers (TP-local), plus any
+    """Linear-state bytes for one request across all linear layers (this rank's share), plus any
     declared slot_states."""
-    n_layers, local_conv_dim, local_v_heads, _ = _linear_local_dims(group, tp_size)
+    n_layers, local_conv_dim, local_v_heads, _ = _linear_local_dims(group, split)
 
     conv_elems = local_conv_dim * (group.conv_kernel_dim - 1)
     rec_elems = local_v_heads * group.key_head_dim * group.value_head_dim
@@ -341,7 +338,7 @@ def state_pool_bytes(config, num_slots: int | None = None) -> int:
         return 0
     slots = num_slots if num_slots is not None else _linear_pool_num_slots(config)
     per_req = linear_state_bytes_per_req(
-        linear_group, config.tp_info.size, config.dtype, slot_states
+        linear_group, config_kv_split(config), config.dtype, slot_states
     )
     return per_req * slots + verify_scratch_bytes(config, getattr(config, "decode_rows_per_req", 1))
 
@@ -351,7 +348,7 @@ def verify_scratch_bytes(config, rows_per_req: int) -> int:
     group = config.model_config.linear_attention_group()
     if group is None or rows_per_req <= 1:
         return 0
-    n_layers, conv_dim, hv, hk = _linear_local_dims(group, config.tp_info.size)
+    n_layers, conv_dim, hv, hk = _linear_local_dims(group, config_kv_split(config))
     rows = n_layers * config.max_running_req * rows_per_req
     stash = rows * (hk * group.key_head_dim + hv * group.value_head_dim + 2 * hv) * 4
     window = rows * conv_dim * (group.conv_kernel_dim - 1) * config.dtype.itemsize

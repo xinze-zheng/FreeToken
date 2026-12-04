@@ -5,11 +5,10 @@ from dataclasses import dataclass
 from typing import ClassVar, Sequence
 
 import torch
-from freetoken.distributed import get_tp_info
 from freetoken.models.config import KVCacheGroupSpec, WindowStateSpec
-from freetoken.utils import align_ceil, div_even
+from freetoken.utils import align_ceil
 
-from .base import BaseKVCachePool, WindowPoolSpec
+from .base import UNSPLIT, BaseKVCachePool, KVSplit, WindowPoolSpec
 from .format import NONE, ROW_SCALE_FORMATS, KVFormat
 
 
@@ -62,6 +61,7 @@ class HybridSWAKVCache(BaseKVCachePool):
         kv_format: KVFormat = NONE,
         window_states: Sequence[WindowStateSpec] = (),
         num_state_rows: Sequence[int] = (),
+        split: KVSplit = UNSPLIT,
     ) -> None:
         self.kv_format = kv_format
         specs = {group.name: group for group in groups if group.num_layers > 0}
@@ -81,10 +81,9 @@ class HybridSWAKVCache(BaseKVCachePool):
         # (translate/store_kv unconditionally index full_to_swa_index_mapping).
         self._swa_paged = True
 
-        tp_size = get_tp_info().size
         self.full_kv_pool = self._allocate_group(
             specs["full"],
-            tp_size=tp_size,
+            split=split,
             outer_size=num_full_pages,
             inner_size=page_size,
             dtype=dtype,
@@ -93,7 +92,7 @@ class HybridSWAKVCache(BaseKVCachePool):
         )
         self.swa_kv_pool = self._allocate_group(
             specs["swa"],
-            tp_size=tp_size,
+            split=split,
             outer_size=self._swa_num_tokens,
             inner_size=1,
             dtype=dtype,
@@ -118,14 +117,14 @@ class HybridSWAKVCache(BaseKVCachePool):
     @staticmethod
     def _allocate_group(
         spec: KVCacheGroupSpec,
-        tp_size: int,
+        split: KVSplit,
         outer_size: int,
         inner_size: int,
         dtype: torch.dtype,
         device: torch.device,
         kv_format: KVFormat = NONE,
     ) -> _KVGroupStorage:
-        local_kv_heads = div_even(spec.num_kv_heads, tp_size, allow_replicate=True)
+        local_kv_heads = split.local_heads(spec.num_kv_heads)
         geom = (spec.num_layers, local_kv_heads, spec.head_dim, device, dtype)
         return HybridSWAKVCache._alloc_group(geom, outer_size, inner_size, kv_format)
 

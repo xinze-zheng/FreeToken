@@ -22,8 +22,14 @@ from typing import ClassVar
 
 import torch
 
-from .base import BaseKVCachePool
+from freetoken.distributed import DistributedInfo
+
+from .base import UNSPLIT, BaseKVCachePool, KVSplit, config_kv_split
 from .format import NONE, ROW_SCALE_FORMATS, KVFormat
+
+# The page size the kpool indexer layout is served with (GLM-5.3): page_size % index_ratio == 0 keeps a pool inside one
+# page, and a context split cuts each page's latent rows evenly for any context split dividing it.
+KPOOL_PAGE_SIZE = 64
 
 
 class MLAKVCache(BaseKVCachePool):
@@ -51,8 +57,15 @@ class MLAKVCache(BaseKVCachePool):
         device: torch.device,
         layer_ids: "tuple[int, ...] | None" = None,
         kv_format: KVFormat = NONE,
+        split: KVSplit = UNSPLIT,
     ) -> None:
+        rows = split.rows
+        if rows is not None and page_size % rows.size:
+            raise ValueError(f"a {page_size}-token page does not split its latent rows {rows.size} ways (--enable-dcp)")
+        if rows is not None and kv_format.quantized:
+            raise ValueError(f"--kv-cache-dtype {kv_format.name} does not store latent rows split by context")
         self.kv_format = kv_format
+        self._split = split
         self._latent_dim = latent_dim
         if layer_ids is None:
             self._num_layers = num_layers
@@ -68,12 +81,18 @@ class MLAKVCache(BaseKVCachePool):
     def _local_layer(self, layer_id: int) -> int:
         return layer_id if self._layer_index is None else self._layer_index[layer_id]
 
+    @property
+    def row_split(self) -> DistributedInfo | None:
+        """The ranks the latent rows split over by context; None keeps every row."""
+        return self._split.rows
+
     def _alloc(self, num_pages: int) -> None:
         self._num_pages = num_pages
         fmt = self.kv_format
         new = torch.zeros if fmt.quantized else torch.empty
+        page_rows = self._split.local_rows(self._page_size)
         self._kv_buffer = new(
-            (1, self._num_layers, num_pages, self._page_size, 1, fmt.elem_dim(self._latent_dim)),
+            (1, self._num_layers, num_pages, page_rows, 1, fmt.elem_dim(self._latent_dim)),
             device=self._device,
             dtype=fmt.elem_tensor_dtype(self._dtype),
         )
@@ -87,9 +106,9 @@ class MLAKVCache(BaseKVCachePool):
 
     # -- views (addressed by GLOBAL layer id; remapped when layer_ids was given) --
     def k_cache(self, layer_id: int) -> torch.Tensor:
-        """Paged latent view ``[num_pages, page_size, latent_dim]``."""
+        """Paged latent view ``[num_pages, page_size, latent_dim]`` (``page_size / N`` rows under a row split)."""
         return self._kv_buffer[0, self._local_layer(layer_id)].view(
-            self._num_pages, self._page_size, -1
+            self._num_pages, self._split.local_rows(self._page_size), -1
         )
 
     def v_cache(self, layer_id: int) -> torch.Tensor:
@@ -119,6 +138,12 @@ class MLAKVCache(BaseKVCachePool):
         store.cu (two-width store).
         """
         rows = self.latent_rows(layer_id)
+        if self.row_split is not None:
+            from freetoken.kernel.triton.context_parallel import store_shard
+
+            values = torch.cat((c_kv, k_rope), dim=-1) if k_rope.shape[-1] else c_kv
+            store_shard(rows, out_loc, values, self.row_split.rank, self.row_split.size)
+            return
         if self.kv_format.quantized:
             from freetoken.kernel.triton.kv_rows import store_latent_rows
 
@@ -142,11 +167,20 @@ class MLAKVCache(BaseKVCachePool):
     def kv_cost(cls, config) -> tuple[int, int, int, int]:
         from .base import spec_kv_bytes_per_token
 
-        per_token = sum(
-            spec_kv_bytes_per_token(spec, config, getattr(config, "kv_format", NONE))
-            for spec in config.model_config.kv_cache_group_specs()
-        )
-        return per_token * config.page_size, 0, config.page_size, 0
+        page = config.page_size
+        rows = config_kv_split(config).rows
+        if rows is not None and page % rows.size:
+            raise ValueError(f"a {page}-token page does not split its latent rows {rows.size} ways (--enable-dcp)")
+        per_page = 0
+        for spec in config.model_config.kv_cache_group_specs():
+            whole = spec_kv_bytes_per_token(spec, config, getattr(config, "kv_format", NONE))
+            if rows is None:
+                per_page += whole * page
+                continue
+            # a rank stores 1/N of each page's latent rows; the index slab stays whole on every rank
+            index = spec.index_head_dim * spec.num_index_layers * 2 // spec.index_ratio
+            per_page += (whole - index) * (page // rows.size) + index * page
+        return per_page, 0, page, 0
 
     def rebuild_from_config(
         self, config, num_pages: int, *, num_swa_pages: int | None = None
@@ -190,12 +224,13 @@ class DSAKVCache(MLAKVCache):
         num_index_layers: int,
         layer_ids: "tuple[int, ...] | None" = None,
         kv_format: KVFormat = NONE,
+        split: KVSplit = UNSPLIT,
     ) -> None:
         self._index_head_dim = index_head_dim
         self._num_index_layers = num_index_layers
         super().__init__(
             latent_dim, num_layers, num_pages, page_size, dtype, device,
-            layer_ids=layer_ids, kv_format=kv_format,
+            layer_ids=layer_ids, kv_format=kv_format, split=split,
         )
 
     def _index_rows(self, num_pages: int) -> int:
