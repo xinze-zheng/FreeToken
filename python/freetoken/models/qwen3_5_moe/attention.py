@@ -4,9 +4,10 @@ from typing import TYPE_CHECKING
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerged, LinearReplicated
+from freetoken.distributed import get_parallel
+from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearQKVMerged, LinearRowParallel
 from freetoken.layers.rotary import get_rope
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import div_even, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -21,15 +22,16 @@ class Qwen3_5Attention(BaseOP):
         attn = paged_attention(q, k, v)
         out = o_proj(attn * sigmoid(gate))
 
-    TP note: uses replicated linears (tp=1 correctness milestone); swap to
-    column/row-parallel for tensor parallelism later.
+    Under --tp N each rank attends N-th of the query heads (one KV head each when there are fewer KV heads than ranks)
+    and the output projections sum.
     """
 
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         head_dim = config.head_dim
         self.layer_id = layer_id
-        self.num_q = config.num_qo_heads
-        self.num_kv = config.num_kv_heads
+        tp = get_parallel().tp
+        self.num_q = div_even(config.num_qo_heads, tp.size)
+        self.num_kv = div_even(config.num_kv_heads, tp.size, allow_replicate=True)
         self.head_dim = head_dim
         self.qo_attn_dim = self.num_q * head_dim
         self.kv_attn_dim = self.num_kv * head_dim
@@ -37,9 +39,9 @@ class Qwen3_5Attention(BaseOP):
         # Fused q/k/v projection (one GEMM instead of three); q half is 2x for the
         # output gate. Split sizes: [num_q*head_dim*2, num_kv*head_dim, num_kv*head_dim].
         self._qkv_split = [self.num_q * head_dim * 2, self.kv_attn_dim, self.kv_attn_dim]
-        self.qkv_proj = LinearColParallelMerged(
-            config.hidden_size, self._qkv_split, has_bias=False,
-            quant_config=config.quant, prefix=f"{prefix}.qkv_proj",
+        self.qkv_proj = LinearQKVMerged(
+            config.hidden_size, head_dim, config.num_qo_heads, config.num_kv_heads,
+            has_bias=False, q_mult=2, quant_config=config.quant, prefix=f"{prefix}.qkv_proj",
         )
         self.q_norm = GemmaPlusOneRMSNorm(head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaPlusOneRMSNorm(head_dim, eps=config.rms_norm_eps)
@@ -60,8 +62,8 @@ class Qwen3_5Attention(BaseOP):
             ),
             mrope_layout=config.rotary_config.mrope_layout,
         )
-        self.o_proj = LinearReplicated(
-            self.qo_attn_dim, config.hidden_size, has_bias=False,
+        self.o_proj = LinearRowParallel(
+            config.num_qo_heads * head_dim, config.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
 

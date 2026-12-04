@@ -9,8 +9,9 @@ engine slices dense weights uniformly with ``shard_weights(model, weights)`` whi
 from __future__ import annotations
 
 import contextlib
+import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Protocol, Union
 
 import torch
 
@@ -172,27 +173,63 @@ class AxisShard:
 
 
 @dataclass(frozen=True)
-class SegmentedShard:
-    """Shard a concatenated tensor along ``axis``, slicing each ``(size, split)`` segment independently."""
+class HeadShard:
+    """Shard ``num_heads`` heads along ``axis``: evenly when ``num_heads >= size``, else replicate one head per rank."""
 
     axis: int
-    segments: tuple[tuple[int, bool], ...]
+    num_heads: int
 
     def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
         if size == 1:
             return tensor
-        expected = sum(size for size, _ in self.segments)
+        if self.num_heads >= size:
+            if self.num_heads % size:
+                raise ValueError(f"cannot split {self.num_heads} heads {size} ways")
+            return TensorPartition(self.axis, rank, size).slice(tensor)
+        if size % self.num_heads:
+            raise ValueError(f"cannot replicate {self.num_heads} heads across {size} ranks")
+        n = tensor.shape[self.axis]
+        if n % self.num_heads:
+            raise ValueError(
+                f"cannot slice {self.num_heads} heads along axis {self.axis} of a {tuple(tensor.shape)} tensor"
+            )
+        step = n // self.num_heads
+        head = rank * self.num_heads // size
+        return tensor.narrow(self.axis, head * step, step).clone()
+
+
+SegmentRule = Union[bool, ShardSpec]
+
+
+@dataclass(frozen=True)
+class SegmentedShard:
+    """Shard a concatenated tensor along ``axis``, slicing each ``(size, rule)`` segment independently.
+
+    ``rule`` is ``True`` (even split along ``axis``), ``False`` (keep whole), or a :class:`ShardSpec`
+    (such as :class:`HeadShard` for KV heads that may replicate when ``num_heads < size``).
+    """
+
+    axis: int
+    segments: tuple[tuple[int, SegmentRule], ...]
+
+    def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
+        if size == 1:
+            return tensor
+        expected = sum(seg_size for seg_size, _ in self.segments)
         if expected != tensor.shape[self.axis]:
             raise ValueError(
                 f"tensor has size {tensor.shape[self.axis]} along axis {self.axis}, "
                 f"expected {expected} from segments {self.segments}"
             )
         part = TensorPartition(self.axis, rank, size)
-        chunks = tensor.split([size for size, _ in self.segments], dim=self.axis)
-        return torch.cat(
-            [part.slice(chunk) if split else chunk for chunk, (_, split) in zip(chunks, self.segments)],
-            dim=self.axis,
-        )
+        chunks = tensor.split([seg_size for seg_size, _ in self.segments], dim=self.axis)
+        out = []
+        for chunk, (_, rule) in zip(chunks, self.segments):
+            if isinstance(rule, bool):
+                out.append(part.slice(chunk) if rule else chunk)
+            else:
+                out.append(rule.slice(chunk, rank, size))
+        return torch.cat(out, dim=self.axis)
 
 
 def collect_shard_specs(model: Any) -> dict[str, ShardEntry]:
@@ -228,6 +265,50 @@ def validate_split_expert_checkpoint(model_path: str) -> None:
         )
 
 
+def split_align(config: Any, prefix: str, axis: int) -> int:
+    """Alignment a split of the projection at ``prefix`` along ``axis`` (0: output rows, 1: input cols) must keep
+    under its quant scheme: block-fp8 splits on block edges both ways, NVFP4 and MX formats on input-group edges."""
+    from freetoken.layers.quantization import QuantKind
+    from freetoken.layers.quantization.scheme import MX_GROUP, NVFP4_GROUP, fp8_block_size
+
+    quant = getattr(config, "quant", None)
+    scheme = quant.scheme_for(prefix) if quant is not None else None
+    if scheme is None:
+        return 1
+    if scheme.kind is QuantKind.FP8_BLOCK:
+        return fp8_block_size(scheme)
+    if axis == 0:
+        return 1
+    if scheme.kind is QuantKind.NVFP4:
+        return NVFP4_GROUP
+    if scheme.kind in (QuantKind.MXFP8, QuantKind.MXFP4):
+        return MX_GROUP
+    return 1
+
+
+def quant_block_splits(
+    config: Any,
+    quantized: Iterable[tuple[str, int, Iterable[int], Iterable[int]]],
+) -> dict[str, bool]:
+    """``check_splits`` entries for split quantized projections: each ``(leaf, axis, layers, per-rank widths)`` names
+    ``model.layers.{layer}.{leaf}`` and the per-rank widths along ``axis`` (0: output rows, 1: input cols)."""
+    out: dict[str, bool] = {}
+    for leaf, axis, layers, widths in quantized:
+        widths = tuple(widths)
+        align = math.lcm(1, *(split_align(config, f"model.layers.{layer}.{leaf}", axis) for layer in layers))
+        if align > 1:
+            per_rank = f"{'/'.join(map(str, widths))} {('rows', 'columns')[axis]} per rank"
+            out[f"{leaf} ({per_rank}) into {align}-wide quant blocks"] = all(w % align == 0 for w in widths)
+    return out
+
+
+def check_splits(family: str, tp_size: int, splits: dict[str, bool]) -> None:
+    """Validate that every sharded dimension in ``splits`` divides cleanly for ``tp_size``."""
+    for what, ok in splits.items():
+        if not ok:
+            raise ValueError(f"{family} cannot split {what} {tp_size} ways; pass a --tp that does")
+
+
 __all__ = [
     "ParallelGroup",
     "ParallelState",
@@ -238,11 +319,15 @@ __all__ = [
     "destroy_parallel_state",
     "parallel_state",
     "AxisShard",
+    "HeadShard",
     "SegmentedShard",
     "ShardEntry",
     "ShardSpec",
     "TensorPartition",
+    "check_splits",
     "collect_shard_specs",
+    "quant_block_splits",
     "shard_weights",
+    "split_align",
     "validate_split_expert_checkpoint",
 ]

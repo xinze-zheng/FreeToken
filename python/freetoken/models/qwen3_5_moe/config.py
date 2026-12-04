@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.layers.quantization import QuantConfig, QuantKind
 from freetoken.models.config import (
@@ -11,6 +11,9 @@ from freetoken.models.config import (
     mrope_layout_from_rope_params,
 )
 from freetoken.models.qwen3_vl.config import parse_vision_config
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 
 def _expert_quant(hf_config: Any, text: Any) -> tuple[str, tuple[int, int] | None]:
@@ -145,4 +148,44 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["parse_config"]
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate Qwen3.5 geometry and checkpoint compatibility under ``tp``."""
+    n = tp.size
+    if n == 1:
+        return
+    from freetoken.distributed.plan import check_splits, quant_block_splits, validate_split_expert_checkpoint
+
+    c = model_config
+    hd, nq, nkv = c.head_dim, c.num_qo_heads, c.num_kv_heads
+    g = c.linear_attention_group()
+    ffn = c.shared_expert_intermediate_size if c.moe_enabled else c.intermediate_size
+    mlp = "mlp.shared_expert" if c.moe_enabled else "mlp"
+    linear = [layer for layer in range(c.num_layers) if c.is_linear_layer(layer)]
+    full = [layer for layer in range(c.num_layers) if not c.is_linear_layer(layer)]
+    splits = {
+        f"{nq} query heads": nq % n == 0,
+        f"{nkv} KV heads": nkv % n == 0 or n % nkv == 0,
+        f"the {ffn}-wide {'shared expert' if c.moe_enabled else 'MLP'}": ffn % n == 0,
+        f"a {c.vocab_size}-token vocab": c.vocab_size % n == 0,
+    }
+    quantized = [
+        ("self_attn.qkv_proj", 0, full, (2 * nq * hd // n, max(nkv // n, 1) * hd)),
+        ("self_attn.o_proj", 1, full, (nq * hd // n,)),
+        (f"{mlp}.gate_up_proj", 0, range(c.num_layers), (ffn // n,)),
+        (f"{mlp}.down_proj", 1, range(c.num_layers), (ffn // n,)),
+    ]
+    if g is not None:
+        k, v, nv = g.num_key_heads * g.key_head_dim, g.num_value_heads * g.value_head_dim, g.num_value_heads
+        splits[f"{g.num_key_heads} GatedDeltaNet key heads"] = g.num_key_heads % n == 0
+        splits[f"{nv} GatedDeltaNet value heads"] = nv % n == 0
+        quantized += [
+            ("linear_attn.in_proj_qkvz", 0, linear, (k // n, v // n)),
+            ("linear_attn.in_proj_ba", 0, linear, (nv // n,)),
+            ("linear_attn.out_proj", 1, linear, (v // n,)),
+        ]
+    check_splits("Qwen3.5", n, {**splits, **quant_block_splits(c, quantized)})
+    if model_path is not None and c.is_moe:
+        validate_split_expert_checkpoint(model_path)
+
+
+__all__ = ["parse_config", "validate_parallel"]

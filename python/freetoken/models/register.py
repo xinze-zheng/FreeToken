@@ -330,6 +330,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_QWEN3_5_PACKED,
         unquantized_modules=_QWEN3_5_UNQUANTIZED,
         spec_drafts=_QWEN3_5_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # text-only Qwen3.5 releases: text_config is the top-level config and there is no tower
     "Qwen3_5MoeForCausalLM": ModelSpec(
@@ -338,6 +339,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_QWEN3_5_PACKED,
         unquantized_modules=_QWEN3_5_UNQUANTIZED,
         spec_drafts=_QWEN3_5_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     "Qwen3_5ForCausalLM": ModelSpec(
         "freetoken.models.qwen3_5_moe",
@@ -345,6 +347,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_QWEN3_5_PACKED,
         unquantized_modules=_QWEN3_5_UNQUANTIZED,
         spec_drafts=_QWEN3_5_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp qwen35 / qwen35moe GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     # the MTP draft reads the nextn block llama.cpp keeps after the last decoder layer
@@ -420,6 +423,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_QWEN3_5_PACKED,
         unquantized_modules=_QWEN3_5_UNQUANTIZED,
         spec_drafts=_QWEN3_5_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # Muse-Glimmer-30B (model_type muse_glimmer): multimodal wrapper config (text tower in
     # text_config, weights under model.language_model.); the windowed ViT under
@@ -633,6 +637,8 @@ def validate_parallel(
 ) -> bool:
     """Run the family's parallel validator for ``tp``; returns True when the family uses ShardSpec + split experts."""
     spec = get_model_spec(model_config.architectures[0])
+    if tp.size > 1 and spec.parse_config == "parse_gguf_config":
+        raise ValueError("GGUF checkpoints serve --tp 1 only: their ggml tensors are not split across GPUs")
     if spec.validate_parallel is None:
         return False
     _load_attr(spec.module, spec.validate_parallel)(tp, model_config, model_path)
