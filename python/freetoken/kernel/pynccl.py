@@ -43,6 +43,27 @@ def _get_pynccl_wrapper_cls():
     return PyNCCLImpl
 
 
+def _use_symmetric_window(
+    *,
+    tp_rank: int,
+    tp_size: int,
+    tp_cpu_group: torch.distributed.ProcessGroup,
+    max_size_bytes: int,
+) -> bool:
+    if max_size_bytes <= 0 or tp_size <= 1:
+        return False
+    override = ENV.PYNCCL_SYMMETRIC.value
+    if override is not None:
+        return bool(override)
+    import torch
+    from freetoken.gpu_select import gpu_identity, is_full_nvlink
+
+    local_uuid = gpu_identity(torch.cuda.current_device())["uuid"]
+    uuids: list[str | None] = [None] * tp_size
+    torch.distributed.all_gather_object(uuids, local_uuid, group=tp_cpu_group)
+    return is_full_nvlink(uuids) if tp_rank == 0 else False
+
+
 def init_pynccl(
     *,
     tp_rank: int,
@@ -57,23 +78,26 @@ def init_pynccl(
     cls = _get_pynccl_wrapper_cls()
     host().load_nccl()  # open libnccl on every rank before the broadcast, so a bad NCCL fails all ranks the same way
 
+    use_sym = _use_symmetric_window(
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        tp_cpu_group=tp_cpu_group,
+        max_size_bytes=max_size_bytes,
+    )
     if tp_rank == 0:
-        id_list = [host().create_nccl_uid()]
-        torch.distributed.broadcast_object_list(
-            id_list,
-            src=0,
-            group=tp_cpu_group,
-        )
+        payload: list[Any] = [host().create_nccl_uid(), use_sym]
     else:
-        id_list = [None]
-        torch.distributed.broadcast_object_list(
-            id_list,
-            src=0,
-            group=tp_cpu_group,
-        )
+        payload = [None, None]
+    torch.distributed.broadcast_object_list(
+        payload,
+        src=0,
+        group=tp_cpu_group,
+    )
 
-    nccl_id = id_list[0]
+    nccl_id, use_sym = payload
     assert not nccl_id is None, f"Failed to get NCCL unique ID on {tp_rank = }"
+    if not use_sym:
+        max_size_bytes = 0
 
     # bypass type checking for the FFI object
     return cls(tp_rank, tp_size, max_size_bytes, nccl_id)  # type: ignore
