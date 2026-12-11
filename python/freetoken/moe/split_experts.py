@@ -145,6 +145,52 @@ class SplitExperts:
             num_experts=config.model_config.num_experts, num_layers=config.model_config.num_moe_layers, device=device,
         )
 
+    def load_low_ram_banks(self, config: EngineConfig, method, plan, device):
+        """Wave-load routed experts directly into GPU VRAM and reduced placed DRAM banks (--moe-low-ram)."""
+        from freetoken.moe.expert_banks import _PARALLEL_READER_SUPPORTED
+        from freetoken.moe.expert_pieces import iter_expert_pieces
+        from freetoken.moe.low_ram import _low_ram_fits_parallel
+        from freetoken.moe.shared_banks import load_placed_low_ram_expert_banks
+
+        parallel = {"serial": False, "parallel": True}.get(config.expert_load)
+        if parallel is None:
+            parallel = _PARALLEL_READER_SUPPORTED
+            if parallel and not config.use_dummy_weight and not _low_ram_fits_parallel(
+                config.model_path, plan.dram_ratio, readers=config.tp_info.size
+            ):
+                logger.warning_rank0(
+                    "low-ram expert banks: low free RAM -> serial wave read (override with --expert-load parallel)"
+                )
+                parallel = False
+        elif parallel and not _PARALLEL_READER_SUPPORTED:
+            raise ValueError("--expert-load parallel: this platform has no O_DIRECT/preadv; use --expert-load serial")
+        logger.info_rank0(f"low-ram expert banks: {'parallel' if parallel else 'serial'} multi-GPU wave read")
+
+        def read(layers):
+            return iter_expert_pieces(config.model_path, config.model_config, method.kind, layers=layers, parallel=parallel)
+
+        return load_placed_low_ram_expert_banks(
+            self.placement, self.rank, method, None if config.use_dummy_weight else read,
+            plan=plan, device=device,
+        )
+
+    def low_ram_pinned_bank_bytes(self, method, plan) -> int:
+        from freetoken.moe.shared_banks import low_ram_arena_bytes
+
+        bank = self.placement.bank_of(self.rank)
+        layout = method.expert_slicing().layout_at(bank.interval.width)
+        return low_ram_arena_bytes(layout, plan.dram_total)
+
+    def low_ram_source_runs(self, method, banks):
+        """ByteRuns of this rank's GPU shard inside a wider shared NUMA DRAM bank, or None under --moe-host-pool rank."""
+        from freetoken.layers.quantization.moe.shard import Interval
+
+        slicing = method.expert_slicing()
+        stored = banks.stored or Interval(0, slicing.intermediate)
+        if stored == self.shard:
+            return None
+        return slicing.bank_runs(stored, self.shard)
+
     def pinned_bank_bytes(self, config: EngineConfig, method) -> int:
         """Host bytes of the bank this rank pins: the whole bank it fetches from, its NUMA node's under --moe-host-pool
         numa, which is wider than the GPU slice the layers' layout describes."""

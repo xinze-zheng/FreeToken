@@ -334,7 +334,7 @@ class OffloadMoELayer(MoELayer):
             return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
         cache.ensure_experts(self.layer_id, topk_ids)
         cache.copy_missing()
-        return self._expert_gemm(
+        out = self._expert_gemm(
             cache,
             hidden_states,
             topk_weights,
@@ -344,6 +344,10 @@ class OffloadMoELayer(MoELayer):
             alphas=cache.alphas_for_slots(self.layer_id),
             is_prefill=False,
         )
+        if cache.low_ram is not None and cache.source_runs is not None:
+            # Under --moe-host-pool numa, drain each rank's scattered DtoH slice before the layer's NCCL all-reduce.
+            cache.flush_evict()
+        return out
 
     def _decode_hybrid(
         self,
@@ -375,10 +379,14 @@ class OffloadMoELayer(MoELayer):
         if executor is None:
             # the routes split the same way on every rank; another rank's pool computes the CPU share for this one
             cache.copy_missing()
-            return self._expert_gemm(
+            out = self._expert_gemm(
                 cache, hidden_states, gpu_w, gpu_slots, views=cache.pool_bank_views(self.layer_id), n=None,
                 alphas=cache.alphas_for_slots(self.layer_id), is_prefill=False,
             )
+            cache.after_hybrid_sync()
+            if cache.low_ram is not None and cache.source_runs is not None:
+                cache.flush_evict()
+            return out
         pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
 
         # Measurement knob: FREETOKEN_HYBRID_OVERLAP=0 syncs the CPU pool *before* the
@@ -399,8 +407,13 @@ class OffloadMoELayer(MoELayer):
             is_prefill=False,
         )
         if not _HYBRID_OVERLAP:
-            return gpu_routed + cpu_routed_early
-        return executor.decode_sync(pending, add_to=gpu_routed)
+            out = gpu_routed + cpu_routed_early
+        else:
+            out = executor.decode_sync(pending, add_to=gpu_routed)
+        cache.after_hybrid_sync()
+        if cache.low_ram is not None and cache.source_runs is not None:
+            cache.flush_evict()
+        return out
 
     def _prefill_routed(
         self,

@@ -916,6 +916,8 @@ class Engine:
         # --expert-load: serial/parallel force the read; auto (None) lets load_expert_banks
         # pick (parallel for scattered experts, with a low-RAM fallback to serial).
         expert_parallel = {"serial": False, "parallel": True}.get(config.expert_load, None)
+        if getattr(config, "moe_low_ram", False):
+            return self._init_low_ram_offload_moe_cache(config, method, layer_methods, expert_parallel)
         check_locked_fetch_config(config)
         # --moe-cpu-layers auto without a manual pin budget: load unpinned, then pin layers until the driver refuses (settle_banks)
         # a model the CPU executor cannot serve takes the estimate path, which rejects it before the load when layers must lock
@@ -1109,6 +1111,146 @@ class Engine:
             self._resolve_hybrid_fetch(config, cache)
         if locked_fetch:
             attach_locked_fetch(cache, config, staging, self._profile_layer_rows)
+        self.moe_offload_cache = cache
+        return cache
+
+    def _init_low_ram_offload_moe_cache(
+        self, config: EngineConfig, method, layer_methods, expert_parallel: bool | None
+    ) -> OffloadMoeCache:
+        """Initialize --moe-low-ram: size VRAM from meta layout first, then stream directly into VRAM + reduced DRAM."""
+        from freetoken.engine.cache_budget import expert_bytes_per_slot, layer_slot_bytes
+        from freetoken.moe.low_ram import load_low_ram_expert_banks, plan_low_ram, spare_slots_override_from_env
+
+        if layer_methods is not None:
+            raise ValueError("--moe-low-ram does not support models with mixed expert quant formats")
+        if method is None or method.kind is QuantKind.GGUF:
+            raise ValueError("--moe-low-ram requires a single non-GGUF safetensors expert format")
+
+        L, E = config.model_config.num_moe_layers, config.model_config.num_experts
+        decode_target = config.model_config.decode_target
+        layout = method.layout()
+        meta_sources = {
+            role: [torch.empty((E, *spec.shape), dtype=spec.dtype, device="meta")] * L
+            for role, spec in layout.items()
+            if not spec.resident
+        }
+        self._moe_layer_slot_bytes = layer_slot_bytes(meta_sources)
+        self._moe_pool_groups = [list(range(L))]
+        self._moe_expert_counts = None
+        self._moe_slot_limit = method.slot_limit()
+        pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
+        size_cap = sum(p.max_num_slots for p in pools)
+        per_slot = expert_bytes_per_slot(meta_sources)
+
+        if config.moe_cache_auto:
+            size, pages, overlap = self._resolve_auto_moe_cache_size(
+                config, None, method, max_slots=size_cap, slot_sources=meta_sources
+            )
+            object.__setattr__(config, "moe_cache_size", size)
+            object.__setattr__(config, "moe_prefill_overlap", overlap)
+            if config.num_page_override is None:
+                object.__setattr__(config, "num_page_override", pages)
+            logger.info_rank0(
+                f"--moe-cache-auto (low-ram) resolved moe_cache_size={size} "
+                f"num_pages={pages} (prefill_overlap={overlap})"
+            )
+        elif config.moe_cache_mem is not None:
+            size = min(config.moe_cache_mem // per_slot, size_cap)
+            overlap = config.moe_prefill_overlap and size >= 2 * E
+            object.__setattr__(config, "moe_cache_size", size)
+            object.__setattr__(config, "moe_prefill_overlap", overlap)
+            logger.info_rank0(
+                f"--moe-cache-mem {mem_GB(config.moe_cache_mem)} (low-ram) resolved moe_cache_size={size} "
+                f"({per_slot / 2**20:.2f} MiB per slot, prefill_overlap={overlap})"
+            )
+        if self.split_experts is not None:
+            # Every TP rank must build an identical LowRamPlan (even when shards or free VRAM differ slightly).
+            sz_t = torch.tensor([int(config.moe_cache_size)], dtype=torch.int64, device="cpu")
+            torch.distributed.all_reduce(sz_t, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
+            synced_size = int(sz_t.item())
+            object.__setattr__(config, "moe_cache_size", synced_size)
+            object.__setattr__(config, "moe_prefill_overlap", config.moe_prefill_overlap and synced_size >= 2 * E)
+        _require_offload_cache_size(config.moe_cache_size, E)
+
+        max_decode_tokens = max(config.max_running_req, 1) * config.decode_rows_per_req
+        plan = plan_low_ram(
+            num_layers=L,
+            num_experts=E,
+            cache_size=config.moe_cache_size,
+            prefill_overlap=config.moe_prefill_overlap,
+            top_k=config.model_config.num_experts_per_tok,
+            max_decode_tokens=max_decode_tokens,
+            decode_target=decode_target,
+            spare_override=spare_slots_override_from_env(),
+        )
+        if plan.prefill_overlap != config.moe_prefill_overlap:
+            logger.info_rank0(
+                f"--moe-low-ram: disabling MoE prefill overlap (cache_size={plan.cache_size} < 3*num_experts={3 * E}) "
+                f"to keep {plan.vram_resident} exclusive VRAM slots"
+            )
+            object.__setattr__(config, "moe_prefill_overlap", plan.prefill_overlap)
+
+        full_bytes = L * E * per_slot
+        dram_bytes = plan.dram_total * per_slot
+        pin_bytes = (
+            self.split_experts.low_ram_pinned_bank_bytes(method, plan)
+            if self.split_experts is not None
+            else dram_bytes
+        )
+        logger.info_rank0(
+            f"{plan.describe()} | DRAM experts (per rank): {mem_GB(dram_bytes)} vs {mem_GB(full_bytes)} baseline "
+            f"(saved {mem_GB(full_bytes - dram_bytes)})"
+        )
+        _check_pin_budget(
+            config,
+            reserved=self._host_tables_bytes,
+            bank_bytes=lambda: pin_bytes,
+            hint=self.split_experts.pin_hint() if self.split_experts else None,
+        )
+
+        try:
+            with _weight_load_context():
+                if self.split_experts is not None:
+                    banks, load_result = self.split_experts.load_low_ram_banks(config, method, plan, self.device)
+                else:
+                    banks, load_result = load_low_ram_expert_banks(
+                        config.model_path,
+                        config.model_config,
+                        method=method,
+                        plan=plan,
+                        device=self.device,
+                        dummy=config.use_dummy_weight,
+                        parallel=expert_parallel,
+                    )
+        except PinFailed as exc:
+            raise RuntimeError(f"{exc}; {_pin_hint(self._host_tables_bytes)}") from exc
+
+        source_runs = self.split_experts.low_ram_source_runs(method, banks) if self.split_experts is not None else None
+        cache = OffloadMoeCache(
+            num_layers=L,
+            num_experts=E,
+            cache_size=plan.cache_size,
+            device=self.device,
+            cache_policy=config.moe_cache_policy,
+            prefill_overlap=plan.prefill_overlap,
+            prefill_hit_d2d=False,
+            quant_format=banks.quant_format,
+            decode_target=decode_target,
+            hybrid_max_fetch=config.moe_hybrid_max_fetch,
+            layout=layout,
+            max_slots=method.slot_limit(),
+            pool_of_layer=[0] * L,
+            pool_sizes=[plan.cache_size],
+            layer_order=config.model_config.moe_layer_order or None,
+        )
+        cache.set_low_ram_sources(load_result, source_runs=source_runs)
+        cache.set_alphas(banks.gate_up_alpha, banks.down_alpha)
+        cache.collect_stats = config.moe_collect_stats
+        layers = attach_offload_moe_cache(self.model, cache)
+        assert len(layers) == L
+        if cache.decode_target == "hybrid":
+            self._init_cpu_moe_executor(config, cache, layers)
+            self._resolve_hybrid_fetch(config, cache)
         self.moe_offload_cache = cache
         return cache
 
@@ -1558,11 +1700,18 @@ class Engine:
         """The batch's logits from its captured graph, or eagerly when none fits."""
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
         with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
-            logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
+            if use_graph:
+                logits = self.graph_runner.replay(batch)
+            else:
+                logits = self.model.forward()
+                if self.moe_offload_cache is not None:
+                    self.moe_offload_cache.flush_evict()
         if self.cpu_moe_executor is not None:
             # One pinned read: surfaces a fired flag-handshake watchdog (dead coordinator
             # -> stale expert outputs) as a loud error instead of silent corruption.
             self.cpu_moe_executor.raise_if_unhealthy()
+        if self.moe_offload_cache is not None and self.moe_offload_cache.low_ram is not None:
+            self.moe_offload_cache.low_ram.raise_if_error()
         return logits
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
@@ -1986,6 +2135,7 @@ _DENSE_MOE_SETTINGS = {
     "moe_locked_max_fetch": 8,
     "moe_prefill_overlap": True,
     "moe_prefill_hit_d2d": False,
+    "moe_low_ram": False,
     "expert_load": "auto",
 }
 
@@ -2388,6 +2538,18 @@ def _adjust_config(config: EngineConfig):
             "--moe-cpu-layers requires --moe-strategy offload or hybrid (got "
             f"{config.moe_strategy!r}); use --moe-strategy cpu to run all layers on CPU"
         )
+
+    if is_moe and getattr(config, "moe_low_ram", False):
+        if config.moe_strategy not in ("offload", "hybrid"):
+            raise ValueError(
+                f"--moe-low-ram requires --moe-strategy offload or hybrid (got {config.moe_strategy!r})"
+            )
+        if config.moe_prefill_hit_d2d:
+            raise ValueError("--moe-low-ram already serves VRAM-resident prefill experts D2D; drop --moe-prefill-hit-d2d")
+        if config.moe_cpu_layers:
+            raise ValueError("--moe-low-ram requires all DRAM banks pinned and does not combine with --moe-cpu-layers")
+        if config.moe_cache_scope != "unified":
+            raise ValueError(f"--moe-low-ram requires --moe-cache-scope unified (got {config.moe_cache_scope!r})")
 
     if is_moe and config.moe_cpu_layers and config.moe_cpu_layers.strip() != "auto":
         if not _parse_cpu_layers_spec(config.moe_cpu_layers, model_config.num_moe_layers):

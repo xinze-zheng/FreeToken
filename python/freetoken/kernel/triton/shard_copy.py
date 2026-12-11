@@ -48,6 +48,36 @@ def _shard_copy_kernel(
         tl.store(dst + d * drow + k, values, mask=mask)
 
 
+@triton.jit
+def _shard_copy_scatter_kernel(
+    dst_ptrs, src_ptrs, narrow_row, wide_row, run_offset, run_length, run_stride, run_zero,
+    dst_ids, src_ids, num,
+    WORD: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Reverse of _shard_copy_kernel: scatter narrow VRAM rows into disjoint slices of wide DRAM rows."""
+    bank = tl.program_id(1)
+    if tl.load(run_zero + bank) != 0:
+        return
+    dst = tl.load(dst_ptrs + bank).to(tl.pointer_type(WORD))
+    src = tl.load(src_ptrs + bank).to(tl.pointer_type(WORD))
+    srow = tl.load(narrow_row + bank)
+    drow = tl.load(wide_row + bank)
+    offset = tl.load(run_offset + bank)
+    length = tl.load(run_length + bank)
+    stride = tl.load(run_stride + bank)
+    chunks = tl.cdiv(srow, BLOCK)
+    total = tl.load(num) * chunks
+    lanes = tl.arange(0, BLOCK).to(tl.int64)
+    for tile in range(tl.program_id(0), total, tl.num_programs(0)):
+        entry = tile // chunks
+        k = (tile % chunks) * BLOCK + lanes
+        mask = k < srow
+        s = tl.load(src_ids + entry).to(tl.int64)
+        d = tl.load(dst_ids + entry).to(tl.int64)
+        values = tl.load(src + s * srow + k, mask=mask)
+        tl.store(dst + d * drow + offset + (k // length) * stride + k % length, values, mask=mask)
+
+
 def copy_word(*sizes: int) -> int:
     """The widest word (8, 4, 2 or 1 bytes) every byte size / address in ``sizes`` is a multiple of."""
     return next(w for w in (8, 4, 2, 1) if all(s % w == 0 for s in sizes))
@@ -78,6 +108,28 @@ def shard_copy(
     )
 
 
+def shard_copy_scatter(
+    dst_ptrs: torch.Tensor,
+    src_ptrs: torch.Tensor,
+    runs: torch.Tensor,
+    dst_ids: torch.Tensor,
+    src_ids: torch.Tensor,
+    num: torch.Tensor,
+    *,
+    word: int,
+    programs: int = 8,
+) -> None:
+    """Scatter narrow rows src_ids[:num] from GPU VRAM into wide DRAM rows dst_ids[:num]."""
+    banks = dst_ptrs.numel()
+    if banks == 0:
+        return
+    _shard_copy_scatter_kernel[(programs, banks)](
+        dst_ptrs, src_ptrs, runs[0], runs[1], runs[2], runs[3], runs[4], runs[5],
+        dst_ids, src_ids, num,
+        WORD=_WORD_TYPES[word], BLOCK=1024, num_warps=4,
+    )
+
+
 @lru_cache(maxsize=None)
 def _memcpy2d_module():
     from freetoken.kernel.utils import load_jit
@@ -91,4 +143,4 @@ def memcpy2d(desc: torch.Tensor, stream: int) -> None:
     _memcpy2d_module().memcpy2d(desc, stream)
 
 
-__all__ = ["copy_word", "memcpy2d", "shard_copy"]
+__all__ = ["copy_word", "memcpy2d", "shard_copy", "shard_copy_scatter"]
