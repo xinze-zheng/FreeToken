@@ -74,8 +74,7 @@ family's row above.
 
 `ft serve --moe-strategy {auto,fused,offload,cpu,hybrid}` (`--moe-backend` is the deprecated old spelling):
 
-- **fused** — experts resident on GPU (needs the VRAM). Serves every expert
-  format except DeepSeek-V4's.
+- **fused** — experts resident on GPU (needs the VRAM).
 - **offload** — experts live in host RAM, an LRU cache of expert slots on GPU;
   misses stream over PCIe.
 - **cpu** — misses are computed on the CPU instead of fetched.
@@ -89,8 +88,7 @@ family's row above.
 
 The GPU and the CPU share one DRAM, so offload only copies experts between two
 names for the same memory. On these GPUs `auto` resolves every MoE model to
-`fused`: the default is the resident path only. DeepSeek-V4 experts
-have no resident path and stay on `offload`. Offload-only flags
+`fused`: the default is the resident path only. Offload-only flags
 (`--moe-cpu-layers`, `--moe-cache-size` / `-rate` / `-auto`,
 `--moe-prefill-hit-d2d`, `--disable-moe-prefill-overlap`) are ignored with a
 warning; pass `--moe-strategy offload` to use them.
