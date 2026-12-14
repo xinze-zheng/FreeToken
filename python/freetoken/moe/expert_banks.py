@@ -256,16 +256,16 @@ def _mixed_expert_banks(model_path, model_config, layer_methods, device, dummy, 
 _PARALLEL_CHUNK = 8 << 20  # default O_DIRECT chunk for the parallel reader
 
 
-def _method_expert_banks(model_path, model_config, method, device, dummy, parallel, workers, chunk, layer_sink=None, resident=False) -> ExpertBanks:
+def _method_expert_banks(model_path, model_config, method, device, dummy, parallel, workers, chunk, layer_sink=None, resident=False, shard: Interval | None = None) -> ExpertBanks:
     from freetoken.moe.expert_pieces import iter_expert_pieces
 
     num_layers = model_config.num_moe_layers
     if dummy:
-        return build_expert_banks(method, num_layers, None, device=device, dummy=True, resident=resident)
+        return build_expert_banks(method, num_layers, None, device=device, dummy=True, resident=resident, shard=shard)
     pieces = iter_expert_pieces(
         model_path, model_config, method.kind, parallel=parallel, workers=workers, chunk=chunk
     )
-    return build_expert_banks(method, num_layers, pieces, device=device, layer_sink=layer_sink, resident=resident)
+    return build_expert_banks(method, num_layers, pieces, device=device, layer_sink=layer_sink, resident=resident, shard=shard)
 
 
 def _host_ram_fits_parallel(model_path: str, readers: int = 1) -> bool:
@@ -355,6 +355,7 @@ def load_expert_banks(
     layer_residency: list[str] | None = None,
     resident: bool = False,
     layer_methods: list | None = None,
+    shard: Interval | None = None,
 ) -> ExpertBanks:
     """Load (or fabricate, with ``dummy=True``) the expert banks. Two paths, both returning
     the same normalized ``ExpertBanks`` and both pinning after fill:
@@ -390,9 +391,13 @@ def load_expert_banks(
     mixed = is_mixed(layer_methods)
     if mixed and layer_residency is not None:
         raise ValueError("experts of several formats do not support --moe-cpu-layers")
+    if shard is not None and mixed:
+        raise ValueError("routed experts split across GPUs must all be in one format")
     if resident:
         assert method is not None and layer_sink is None and layer_residency is None
     if model_path and is_ftw_checkpoint(model_path) and not dummy:
+        if shard is not None:
+            raise ValueError("FTW expert banks hold whole experts and cannot be sliced into a shard")
         if resident:
             banks = load_ftw_banks_to_device(model_path, num_layers=model_config.num_moe_layers, device=device, workers=workers, chunk=chunk)
         else:
@@ -421,7 +426,13 @@ def load_expert_banks(
         # it OOMs where the serial path (reclaimable file mmap) survives. Drop to serial when
         # free RAM can't cover the banks + one shard's transient. (--expert-load serial/parallel
         # bypass this by forcing ``parallel`` explicitly.)
-        if parallel and not _host_ram_fits_parallel(model_path):
+        readers = 1
+        if shard is not None:
+            from freetoken.distributed.info import try_get_tp_info
+
+            tp = try_get_tp_info()
+            readers = tp.size if tp is not None else 1
+        if parallel and not _host_ram_fits_parallel(model_path, readers=readers):
             logger.warning_rank0(
                 "expert banks: low free RAM -> serial build (avoids parallel-reader OOM; "
                 "override with --expert-load parallel)"
@@ -438,13 +449,15 @@ def load_expert_banks(
         if mixed:
             return _mixed_expert_banks(model_path, model_config, layer_methods, device, dummy, par, workers, chunk, layer_sink, resident)
         if method is not None and method.kind is QuantKind.GGUF:
+            if shard is not None:
+                raise ValueError("GGUF experts cannot be sliced into a shard")
             from freetoken.models.gguf.experts import load_gguf_expert_banks
 
             # each layer keeps its own ggml types, so the banks come from the file, not from one method's layout
             return load_gguf_expert_banks(model_path, model_config.num_moe_layers, first_layer=model_config.first_k_dense_replace, dummy=dummy, device=device if resident else None)
         if method is None:
             raise ValueError("the experts of a raw checkpoint are packed by the offload layers' MoE quant method; pass method=")
-        return _method_expert_banks(model_path, model_config, method, device, dummy, par, workers, chunk, layer_sink, resident)
+        return _method_expert_banks(model_path, model_config, method, device, dummy, par, workers, chunk, layer_sink, resident, shard=shard)
 
     with requested_residency(layer_residency) as residency_plan:
         try:
