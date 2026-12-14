@@ -662,3 +662,131 @@ def test_expert_tp_layer_over_two_gpus_matches_one_gpu(is_prefill, tmp_path):
             h = gate_up[e] @ x[t].float()
             ref[t] += w[t, k] * (down[e] @ (F.silu(h[:512]) * h[512:]))
     torch.testing.assert_close(y0, ref, rtol=2e-2, atol=2e-2 * float(ref.abs().max()))
+
+
+def test_place_resident_experts_splits_aligned_across_hosts(monkeypatch):
+    """Resident ('fused') split experts share no host banks, so ranks on distinct hosts are allowed
+    and each rank receives its alignment-checked slice of the intermediate dim."""
+    import torch.distributed as dist
+    from freetoken.distributed import ParallelGroup, parallel_state
+    from freetoken.moe.split_experts import place_resident_experts
+
+    method = FORMATS["ds_mxfp4"][0](2048)
+    cfg = SimpleNamespace(
+        tp_info=SimpleNamespace(rank=1, size=2),
+        moe_strategy="fused",
+        model_config=SimpleNamespace(moe_intermediate_size=2048, decode_target="gpu"),
+        cuda_graph_bs=[1],
+    )
+    fake_records = [
+        ("host-a", 0, {0: [0, 1]}, "triton", ("GB10", (12, 1))),
+        ("host-b", 0, {0: [0, 1]}, "triton", ("GB10", (12, 1))),
+    ]
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _d: "GB10")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
+    monkeypatch.setattr(dist, "all_gather_object", lambda out, _obj, group=None: out.__setitem__(slice(None), fake_records))
+
+    with parallel_state(tp=ParallelGroup(1, 2)):
+        shard = place_resident_experts(cfg, method, [method], device=torch.device("cuda", 0), cpu_group=object())
+    assert shard == Interval(1024, 2048)
+
+
+def _resident_dsfp4_tp_worker(rank, store_path, is_prefill, out):
+    import torch.distributed as dist
+
+    from freetoken.core import Context, set_global_ctx
+    from freetoken.distributed import DistributedInfo, ParallelGroup, ParallelState, TorchDistributedImpl, set_parallel_state, set_tp_info
+    from freetoken.layers.moe import MoELayer
+    from freetoken.layers.quantization import Fp8BlockConfig
+    from freetoken.moe.expert_banks import attach_resident_banks, build_expert_banks
+    from freetoken.moe.split_experts import place_resident_experts
+
+    i = 512
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    dist.init_process_group("nccl", init_method=f"file://{store_path}", rank=rank, world_size=2, device_id=dev)
+    cpu_group = dist.new_group(backend="gloo")
+    set_tp_info(rank, 2)
+    state = ParallelState(tp=ParallelGroup(rank, 2, impl=TorchDistributedImpl()))
+    set_parallel_state(state)
+    ctx = Context(page_size=128)
+    set_global_ctx(ctx)
+
+    quant = Fp8BlockConfig({
+        "quant_method": "fp8", "activation_scheme": "dynamic",
+        "weight_block_size": [128, 128], "scale_fmt": "ue8m0", "expert_dtype": "fp4",
+    })
+    # Provisional whole-width method for placement (mirrors Engine._place_experts)
+    state.expert_shard = Interval(0, i)
+    probe = MoELayer(E, TOPK, H, i, activation="swiglu_clamp", limit=7.0, layer_id=0, quant_config=quant, prefix="model.layers.0.ffn.experts")
+    cfg = SimpleNamespace(
+        tp_info=DistributedInfo(rank, 2), moe_strategy="fused",
+        model_config=SimpleNamespace(moe_intermediate_size=i, decode_target="gpu"),
+        cuda_graph_bs=[],
+    )
+    shard = place_resident_experts(cfg, probe.quant_method, [probe.quant_method], device=dev, cpu_group=cpu_group)
+    assert shard == Interval(rank * i // 2, (rank + 1) * i // 2)
+    state.expert_shard = shard
+
+    layer = MoELayer(E, TOPK, H, i, activation="swiglu_clamp", limit=7.0, layer_id=0, quant_config=quant, prefix="model.layers.0.ffn.experts")
+    assert layer.quant_method.cpu_format == "ds_fp4"
+    pieces = _ds_mxfp4(torch.Generator().manual_seed(17), i)
+    banks = build_expert_banks(layer.quant_method, 1, iter([(0, 0, E, pieces)]), device=dev, resident=True, shard=shard)
+    attach_resident_banks([layer], banks)
+    assert tuple(layer._expert_banks["gate_up"].shape) == (E, i, H // 2)
+    assert tuple(layer._expert_banks["down"].shape) == (E, H, i // 4)
+
+    # T=400 with TOPK=2 gives 800 routes (>= _GROUPED_MIN_ROUTES=768) -> exercises grouped prefill GEMM
+    T = 400 if is_prefill else 4
+    g = torch.Generator().manual_seed(18)
+    x = (torch.randn(T, H, generator=g) * 0.1).bfloat16().to(dev)
+    ids = torch.randint(0, E, (T, TOPK), generator=g, dtype=torch.int32).to(dev)
+    w = torch.rand(T, TOPK, generator=g).to(dev)
+    w = (w / w.sum(-1, keepdim=True)).float()
+    with ctx.forward_batch(SimpleNamespace(is_prefill=is_prefill)):
+        y = layer.routed_forward(x.clone(), w.clone(), ids.clone())
+    torch.cuda.synchronize(dev)
+    out[rank] = (y.float().cpu().tolist(), x.cpu().tolist(), ids.cpu().tolist(), w.cpu().tolist())
+    dist.barrier(group=cpu_group)
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_resident_dsfp4_tp_layer_over_two_gpus_matches_one_gpu(is_prefill, tmp_path, monkeypatch):
+    import torch.multiprocessing as mp
+    import freetoken.core
+    from freetoken.core import Context
+    from freetoken.distributed import ParallelGroup, parallel_state
+    from freetoken.distributed.info import set_tp_info, try_get_tp_info
+    from freetoken.layers.moe import MoELayer
+    from freetoken.layers.quantization import Fp8BlockConfig
+    from freetoken.moe.expert_banks import attach_resident_banks, build_expert_banks
+
+    with mp.get_context("spawn").Manager() as manager:
+        out = manager.dict()
+        mp.spawn(_resident_dsfp4_tp_worker, args=(str(tmp_path / "store"), is_prefill, out), nprocs=2)
+        y0 = torch.tensor(out[0][0])
+        y1 = torch.tensor(out[1][0])
+        x = torch.tensor(out[0][1], dtype=torch.bfloat16, device="cuda")
+        ids = torch.tensor(out[0][2], dtype=torch.int32, device="cuda")
+        w = torch.tensor(out[0][3], dtype=torch.float32, device="cuda")
+    assert torch.equal(y0, y1)
+
+    if try_get_tp_info() is None:
+        set_tp_info(0, 1)
+    quant = Fp8BlockConfig({
+        "quant_method": "fp8", "activation_scheme": "dynamic",
+        "weight_block_size": [128, 128], "scale_fmt": "ue8m0", "expert_dtype": "fp4",
+    })
+    ctx = Context(page_size=128)
+    monkeypatch.setattr(freetoken.core, "_GLOBAL_CTX", ctx)
+    with parallel_state(tp=ParallelGroup(0, 1)):
+        ref_layer = MoELayer(E, TOPK, H, 512, activation="swiglu_clamp", limit=7.0, layer_id=0, quant_config=quant, prefix="model.layers.0.ffn.experts")
+        pieces = _ds_mxfp4(torch.Generator().manual_seed(17), 512)
+        ref_banks = build_expert_banks(ref_layer.quant_method, 1, iter([(0, 0, E, pieces)]), device=torch.device("cuda"), resident=True)
+        attach_resident_banks([ref_layer], ref_banks)
+        with ctx.forward_batch(SimpleNamespace(is_prefill=is_prefill)):
+            ref = ref_layer.routed_forward(x.clone(), w.clone(), ids.clone()).float().cpu()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(y0, ref, rtol=2e-2, atol=2e-2 * float(ref.abs().max()))
