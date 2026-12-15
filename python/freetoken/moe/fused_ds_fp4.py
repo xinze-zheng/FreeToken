@@ -24,7 +24,7 @@ from freetoken.moe.fused import moe_align_block_size
 _TL_DTYPE = None
 
 
-# packed bytes per decode K tile; every K the decode GEMM sees (H, and I or its shard) is a multiple of twice this
+# default packed bytes per decode K tile (256 values); shrunk by powers of 2 down to 16 (one 32-value scale group) when K // 2 is not a multiple
 DECODE_BLOCK_KB = 128
 
 
@@ -70,6 +70,8 @@ def _grouped_decode(
     # packed FP4 scale groups.
     BLOCK_SIZE_N = 16
     BLOCK_SIZE_KB = DECODE_BLOCK_KB
+    while BLOCK_SIZE_KB > 16 and (K // 2) % BLOCK_SIZE_KB:
+        BLOCK_SIZE_KB //= 2
     _NW = 2
     assert (K // 2) % BLOCK_SIZE_KB == 0, (K, BLOCK_SIZE_KB)
     grid = (total_routes, triton.cdiv(N, BLOCK_SIZE_N))

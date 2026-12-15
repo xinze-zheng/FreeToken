@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from freetoken.distributed import ParallelGroup
 from freetoken.models.config import (
     FullAttentionGroupConfig,
     ModelConfig,
@@ -117,4 +118,53 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["parse_config"]
+def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+    """Validate GLM-5.2's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    a, n = model_config.glm_dsa_args, tp.size
+    if n == 1:
+        return
+    shared = model_config.moe_intermediate_size * max(1, model_config.n_shared_experts)
+    splits = {
+        f"{a.num_heads} MLA heads": a.num_heads % n == 0,
+        f"the {shared}-wide shared expert": shared % n == 0,
+        f"a {model_config.vocab_size}-token vocab": model_config.vocab_size % n == 0,
+    }
+    if model_config.first_k_dense_replace > 0:
+        splits[f"the {model_config.intermediate_size}-wide dense MLPs"] = model_config.intermediate_size % n == 0
+    for what, ok in splits.items():
+        if not ok:
+            raise ValueError(f"GLM-5.2 cannot split {what} {n} ways; pass a --tp that does")
+    quant = getattr(model_config, "quant", None)
+    if quant is not None:
+        from freetoken.layers.quantization.scheme import QuantKind, fp8_block_size
+
+        checked = [
+            ("model.layers.0.self_attn.q_b_proj", a.num_heads * a.qk_head_dim),
+            ("model.layers.0.self_attn.o_proj", a.num_heads * a.v_head_dim),
+        ]
+        if model_config.first_k_dense_replace > 0:
+            checked.extend([
+                ("model.layers.0.mlp.gate_proj", model_config.intermediate_size),
+                ("model.layers.0.mlp.down_proj", model_config.intermediate_size),
+            ])
+        moe_layer = model_config.first_k_dense_replace
+        if moe_layer < model_config.num_layers:
+            checked.extend([
+                (f"model.layers.{moe_layer}.mlp.shared_experts.gate_proj", shared),
+                (f"model.layers.{moe_layer}.mlp.shared_experts.down_proj", shared),
+            ])
+        for name, dim in checked:
+            scheme = quant.scheme_for(name)
+            if scheme is not None and scheme.kind is QuantKind.FP8_BLOCK:
+                block = fp8_block_size(scheme)
+                if (dim // n) % block:
+                    raise ValueError(
+                        f"GLM-5.2 cannot split {name} ({dim}) {n} ways into fp8 blocks of {block}; pass a --tp that does"
+                    )
+    if model_path is not None:
+        from freetoken.distributed.plan import validate_split_expert_checkpoint
+
+        validate_split_expert_checkpoint(model_path)
+
+
+__all__ = ["parse_config", "validate_parallel"]

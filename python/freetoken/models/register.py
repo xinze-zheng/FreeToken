@@ -328,6 +328,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         unquantized_modules=(
             "embed", "head", "*.compressor.wkv", "*.compressor.wgate", "*.indexer.wk", "*.indexer.weights_proj", "vision.*", "aligner.*",
         ),
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp deepseek41 GGUF (text; unsloth DeepSeek-V4.1-Flash-1017-GGUF): the same model classes with every tensor in its packed ggml type
     "DeepseekV41GGUFForCausalLM": ModelSpec(
@@ -337,6 +338,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         iter_weights="iter_gguf_weights",
         # the GGUF scheme reads expert types in (gate, up, down) order
         packed_modules_mapping=_EXPERTS_W132_PACKED,
+        validate_parallel="validate_gguf_parallel",
     ),
     "Qwen3_5MoeForConditionalGeneration": ModelSpec(
         "freetoken.models.qwen3_5_moe",
@@ -556,6 +558,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.glm_moe_dsa",
         "GlmMoeDsaForCausalLM",
         packed_modules_mapping=_EXPERTS_PACKED,
+        validate_parallel="validate_parallel",
     ),
     # GLM-5.3-Flash (model_type glm5_next): hybrid KDA linear attention (34/45 layers)
     # + NoPE-MLA/DSA with a kpool-compressed indexer (11/45), mHC x4 residual streams,

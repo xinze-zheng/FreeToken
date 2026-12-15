@@ -36,10 +36,8 @@ class TritonMxfp4MoEKernel(MoEKernel):
         return {"act_block": int(cfg.act_block)}
 
     def shard_alignment(self, cfg: MoEConfig) -> int:
-        from freetoken.moe.fused_ds_fp4 import DECODE_BLOCK_KB
-
-        # whole decode K tiles, and the down GEMM's act_block activation quant runs along I: an edge inside one changes the numerics
-        return math.lcm(2 * DECODE_BLOCK_KB, int(cfg.act_block or 1))
+        # whole MXFP4 scale groups (32 values = 16 packed bytes) and whole act_block quant groups along I
+        return math.lcm(GROUP, int(cfg.act_block or 1))
 
     def bank_axes(self, cfg: MoEConfig) -> dict[str, IntermediateAxis]:
         return {"gate_up": GATE_UP_ROWS, "gate_up_scale": GATE_UP_ROWS, "down": COLS, "down_scale": COLS}

@@ -637,3 +637,406 @@ def test_init_pynccl_broadcasts_rank0_effective_size_even_with_per_rank_mismatch
 
     assert gather_calls == 2
     assert captured == [(0, 2, 4096, b"uid"), (1, 2, 4096, b"uid")]
+
+
+def test_glm_moe_dsa_meta_model_specs_and_validator():
+    from freetoken.layers import set_rope_device
+    from freetoken.layers.quantization.scheme import fp8_block_scheme
+    from freetoken.models.config import FullAttentionGroupConfig, ModelConfig, RotaryConfig
+    from freetoken.models.glm_moe_dsa import GlmMoeDsaForCausalLM
+    from freetoken.models.glm_moe_dsa.args import GlmMoeDsaArgs
+    from freetoken.models.glm_moe_dsa.mlp import GlmDsaGatedMLP
+
+    args = GlmMoeDsaArgs(
+        hidden_size=128, num_heads=8, q_lora_rank=32, kv_lora_rank=64, qk_nope_head_dim=64, qk_rope_head_dim=64,
+        v_head_dim=64, norm_eps=1e-5, rope_theta=10000.0, rope_interleave=True, indexer_rope_interleave=True,
+        max_position=1024, index_n_heads=4, index_head_dim=64, index_topk=16, indexer_types=("full", "shared"),
+    )
+    rc = RotaryConfig(head_dim=128, rotary_dim=64, max_position=1024, base=10000.0, scaling=None)
+    cfg = ModelConfig(
+        num_layers=2, num_qo_heads=8, num_kv_heads=1, head_dim=128, hidden_size=128, vocab_size=64,
+        intermediate_size=256, hidden_act="silu", rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rotary_config=rc,
+        attention_groups=(
+            FullAttentionGroupConfig(
+                name="full", layer_ids=(0, 1), num_kv_heads=1, head_dim=128, rotary_config=rc,
+                mla=True, index_head_dim=64, num_index_layers=1,
+            ),
+        ),
+        num_experts=4, num_experts_per_tok=2, moe_intermediate_size=128, norm_topk_prob=True,
+        model_type="glm_moe_dsa", architectures=["GlmMoeDsaForCausalLM"], moe_enabled=True,
+        first_k_dense_replace=1, n_shared_experts=1, routed_scaling_factor=1.0, n_group=1, topk_group=1,
+        glm_dsa_args=args,
+    )
+    tp2 = ParallelGroup(1, 2, impl=SpyImpl(size=2))
+    assert validate_parallel(cfg, tp2) is True
+    assert validate_parallel(cfg, ParallelGroup(0, 1)) is True
+
+    # Indivisible MLA heads / dense MLP / shared expert / vocab rejected early.
+    with pytest.raises(ValueError, match="MLA heads"):
+        validate_parallel(cfg, ParallelGroup(0, 3))
+    bad_shared = SimpleNamespace(**{**cfg.__dict__, "moe_intermediate_size": 6})
+    with pytest.raises(ValueError, match="shared expert"):
+        validate_parallel(bad_shared, ParallelGroup(0, 4))
+    bad_dense = SimpleNamespace(**{**cfg.__dict__, "intermediate_size": 6})
+    with pytest.raises(ValueError, match="dense MLPs"):
+        validate_parallel(bad_dense, ParallelGroup(0, 4))
+    # FP8 block alignment enforced when a sharded projection carries FP8_BLOCK.
+    fp8_128 = _FixedSchemeConfig(fp8_block_scheme("float", 128))
+    cfg_fp8 = SimpleNamespace(**{**cfg.__dict__, "quant": fp8_128})
+    with pytest.raises(ValueError, match="fp8 blocks of 128"):
+        validate_parallel(cfg_fp8, ParallelGroup(0, 2))
+
+    object.__setattr__(cfg, "moe_strategy", "offload")
+    object.__setattr__(cfg, "decode_target", "gpu")
+    set_rope_device(torch.device("cpu"))
+    with parallel_state(tp=tp2, expert_shard=Interval(64, 128)), torch.device("meta"):
+        model = GlmMoeDsaForCausalLM(cfg)
+    specs = collect_shard_specs(model)
+    # Latent projections, indexer, and router stay replicated; head/MLP/vocab projections shard.
+    assert not any("indexer" in k or "q_a_proj" in k or "kv_a_proj" in k or k.endswith(".gate.weight") for k in specs)
+    assert set(specs) == {
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+        "model.layers.0.self_attn.q_b_proj.weight",
+        "model.layers.0.self_attn.kv_b_proj.weight",
+        "model.layers.0.self_attn.o_proj.weight",
+        "model.layers.0.mlp.gate_proj.weight",
+        "model.layers.0.mlp.up_proj.weight",
+        "model.layers.0.mlp.down_proj.weight",
+        "model.layers.1.self_attn.q_b_proj.weight",
+        "model.layers.1.self_attn.kv_b_proj.weight",
+        "model.layers.1.self_attn.o_proj.weight",
+        "model.layers.1.mlp.shared_experts.gate_proj.weight",
+        "model.layers.1.mlp.shared_experts.up_proj.weight",
+        "model.layers.1.mlp.shared_experts.down_proj.weight",
+    }
+    assert model.model.layers.op_list[1].mlp.experts.expert_shard == (64, 128)
+
+    # GlmDsaGatedMLP TP=2 partial sums match TP=1 on CPU.
+    g = torch.Generator().manual_seed(17)
+    x = torch.randn(3, 32, generator=g)
+    full_w = {
+        "gate_proj.weight": torch.randn(64, 32, generator=g),
+        "up_proj.weight": torch.randn(64, 32, generator=g),
+        "down_proj.weight": torch.randn(32, 64, generator=g),
+    }
+    with parallel_state(tp=SINGLE_GROUP):
+        ref = GlmDsaGatedMLP(32, 64)
+    ref.load_state_dict({k: v.clone() for k, v in full_w.items()})
+    y_ref = ref.forward(x)
+    partials = []
+    for rank in range(2):
+        tp = ParallelGroup(rank, 2)
+        with parallel_state(tp=tp):
+            mod = GlmDsaGatedMLP(32, 64)
+        mod.load_state_dict(dict(shard_weights(mod, full_w.items(), tp)))
+        partials.append(mod.forward(x, reduce=False))
+    torch.testing.assert_close(partials[0] + partials[1], y_ref, rtol=1e-5, atol=1e-5)
+
+
+def test_deepseek_v41_multimodal_meta_model_specs_and_validator():
+    from freetoken.layers.quantization.scheme import fp8_block_scheme
+    from freetoken.models.deepseek_v41 import DeepseekV41ForCausalLM
+    from freetoken.models.deepseek_v41.args import DeepseekV41Args
+    from freetoken.models.deepseek_v41.config import VisionConfig, model_config_from_args
+    from freetoken.models.register import checkpoint_quant_config, get_model_spec
+
+    args = DeepseekV41Args(
+        vocab_size=256, dim=128, moe_inter_dim=256, n_layers=3, n_mtp_layers=0, n_heads=8,
+        n_routed_experts=4, n_shared_experts=1, n_activated_experts=2,
+        q_lora_rank=64, head_dim=64, rope_head_dim=16, o_groups=4, o_lora_rank=32,
+        window_size=64, compress_ratios=(0, 2, 2), kv_source_layers=(1,), index_source_layers=(1,),
+        index_n_heads=2, index_head_dim=32, index_topk=8, hc_mult=2, hc_sinkhorn_iters=4,
+        engram_layer_ids=(0,), engram_num_embeddings=(256,), engram_max_ngram_size=3,
+        engram_vocab_size=100, engram_n_heads=2, engram_head_dim=32, engram_compressed_vocab_size=256,
+    )
+    vc = VisionConfig(num_hidden_layers=1, hidden_size=64, num_attention_heads=4, intermediate_size=128, patch_size=14, downsample_ratio=2)
+    cfg = model_config_from_args(args, max_position=1024, vision=vc, image_token_id=255)
+    tp2 = ParallelGroup(0, 2, impl=SpyImpl(size=2))
+    assert validate_parallel(cfg, tp2) is True
+    assert validate_parallel(cfg, ParallelGroup(0, 4)) is True
+
+    # Indivisible output groups / shared expert / vocab / GGUF rejected early.
+    with pytest.raises(ValueError, match="output groups"):
+        validate_parallel(cfg, ParallelGroup(0, 8))
+    gguf_cfg = SimpleNamespace(architectures=["DeepseekV41GGUFForCausalLM"], moe_enabled=True, moe_intermediate_size=256)
+    with pytest.raises(ValueError, match="GGUF"):
+        validate_parallel(gguf_cfg, tp2)
+
+    # Real DeepSeek-V4.1-Flash geometry (moe_inter_dim=2304, block-32 FP8) passes at TP=2, 4, 8.
+    fp8_32 = fp8_block_scheme("e8m0", 32)
+    hf_real = SimpleNamespace(
+        architectures=["DeepseekV41ForCausalLM"],
+        quantization_config={"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [32, 32], "scale_fmt": "ue8m0", "expert_dtype": "fp4"},
+    )
+    quant_real = checkpoint_quant_config(None, hf_real, get_model_spec("DeepseekV41ForCausalLM"))
+    real_args = DeepseekV41Args(compress_ratios=(0,) * 40)
+    real_cfg = model_config_from_args(real_args, max_position=4096)
+    object.__setattr__(real_cfg, "quant", quant_real)
+    for ways in (2, 4, 8):
+        assert validate_parallel(real_cfg, ParallelGroup(0, ways)) is True
+
+    # Block-32 misalignment on wo_a / shared_experts is caught early.
+    bad_block_args = DeepseekV41Args(
+        vocab_size=256, dim=128, moe_inter_dim=64, n_layers=3, n_mtp_layers=0, n_heads=8,
+        n_routed_experts=4, n_shared_experts=1, n_activated_experts=2,
+        q_lora_rank=64, head_dim=64, rope_head_dim=16, o_groups=4, o_lora_rank=32,
+        window_size=64, compress_ratios=(0, 2, 2), kv_source_layers=(1,), index_source_layers=(1,),
+    )
+    bad_block_cfg = SimpleNamespace(**{**cfg.__dict__, "dsv41_args": bad_block_args, "quant": _FixedSchemeConfig(fp8_32)})
+    with pytest.raises(ValueError, match="fp8 blocks of 32"):
+        validate_parallel(bad_block_cfg, ParallelGroup(0, 4))
+
+    # Build multimodal quantized (FP8 block-32) meta model: vision, compressor, indexer, engram, mHC stay replicated.
+    object.__setattr__(cfg, "quant", quant_real)
+    object.__setattr__(cfg, "moe_strategy", "offload")
+    object.__setattr__(cfg, "decode_target", "gpu")
+    with parallel_state(tp=tp2, expert_shard=Interval(0, 128)), torch.device("meta"):
+        model = DeepseekV41ForCausalLM(cfg)
+    specs = collect_shard_specs(model)
+    assert not any(
+        k.startswith("visual.") or "compressor" in k or "indexer" in k or "engram" in k or "hc_" in k or "wq_a" in k or "wkv" in k
+        for k in specs
+    )
+    expected = {"model.embed.weight", "head.weight"}
+    for i in range(3):
+        expected.update({
+            f"model.layers.{i}.attn.attn_sink",
+            f"model.layers.{i}.attn.wo_a",
+            f"model.layers.{i}.attn.wo_a_scale",
+            f"model.layers.{i}.attn.wq_b.weight",
+            f"model.layers.{i}.attn.wq_b.weight_scale_inv",
+            f"model.layers.{i}.attn.wo_b.weight",
+            f"model.layers.{i}.attn.wo_b.weight_scale_inv",
+            f"model.layers.{i}.ffn.shared_experts.w1.weight",
+            f"model.layers.{i}.ffn.shared_experts.w1.weight_scale_inv",
+            f"model.layers.{i}.ffn.shared_experts.w2.weight",
+            f"model.layers.{i}.ffn.shared_experts.w2.weight_scale_inv",
+            f"model.layers.{i}.ffn.shared_experts.w3.weight",
+            f"model.layers.{i}.ffn.shared_experts.w3.weight_scale_inv",
+        })
+    assert set(specs) == expected
+    assert model.model.layers.op_list[0].ffn.experts.expert_shard == (0, 128)
+
+
+def _run_mla_engine_rank(rank, world_size, port, model_path, prompt, decode_steps, out_path, quant_backend=None):
+    from freetoken.core import Batch, Req, SamplingParams
+    from freetoken.distributed import DistributedInfo
+    from freetoken.engine.config import EngineConfig
+    from freetoken.engine.engine import Engine
+
+    class _PortEngineConfig(EngineConfig):
+        max_extend_tokens: int = 512
+
+        @property
+        def distributed_addr(self) -> str:
+            return f"tcp://127.0.0.1:{port}"
+
+    cfg = _PortEngineConfig(
+        model_path=model_path,
+        tp_info=DistributedInfo(rank=rank, size=world_size),
+        dtype=torch.bfloat16,
+        max_running_req=2,
+        moe_strategy="offload",
+        moe_cache_auto=True,
+        quant_backend=quant_backend,
+        cuda_graph_bs=[1],
+        max_seq_len_override=512,
+        num_token_override=4096,
+        memory_ratio=0.45,
+    )
+    engine = Engine(cfg)
+    try:
+        dev, stream = engine.device, engine.stream
+        with torch.inference_mode(), torch.cuda.stream(stream):
+            L = len(prompt)
+            ps = engine.config.page_size
+            total_slots = -(-(L + decode_steps + 1) // ps) * ps
+            locs = torch.arange(total_slots, dtype=torch.int32, device=dev)
+            row = engine.page_table[0]
+            row[:total_slots] = locs
+            if hasattr(engine.kv_cache, "alloc_swa"):
+                engine.kv_cache.alloc_swa(locs)
+            req = Req(
+                input_ids=torch.tensor(prompt, dtype=torch.int32),
+                table_idx=0, cached_len=0, output_len=decode_steps, uid=1,
+                sampling_params=SamplingParams(temperature=0.0), cache_handle=None,
+            )
+            batch = Batch(reqs=[req], phase="prefill")
+            batch.padded_reqs = batch.reqs
+            batch.input_ids = torch.tensor(prompt, dtype=torch.int32, device=dev)
+            batch.positions = torch.arange(L, dtype=torch.int32, device=dev)
+            batch.out_loc = row[:L]
+            engine.attn_backend.prepare_metadata(batch)
+            prefill_logits = engine.forward_logits(batch).float().cpu()
+            req.complete_one()
+
+            decode_logits = []
+            tok = int(prefill_logits[-1].argmax().item())
+            for step in range(decode_steps):
+                pos = L + step
+                row[pos] = pos
+                req.append_host(torch.tensor([tok], dtype=torch.int32))
+                b = Batch(reqs=[req], phase="decode")
+                b.padded_reqs = b.reqs
+                b.input_ids = torch.tensor([tok], dtype=torch.int32, device=dev)
+                b.positions = torch.tensor([pos], dtype=torch.int32, device=dev)
+                b.out_loc = row[pos : pos + 1]
+                b.active_table_idx = torch.tensor([0], dtype=torch.int32, device=dev)
+                engine.attn_backend.prepare_metadata(b)
+                logits = engine.forward_logits(b).float().cpu()
+                decode_logits.append(logits)
+                tok = int(logits[-1].argmax().item())
+                req.complete_one()
+        torch.cuda.synchronize(dev)
+        if rank == 0:
+            torch.save({"prefill": prefill_logits[-1:], "decode": torch.cat(decode_logits, dim=0)}, out_path)
+    finally:
+        engine.shutdown()
+
+
+def _free_tcp_port() -> int:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _write_tiny_glm_moe_dsa_nvfp4(folder):
+    from safetensors.torch import save_file
+
+    g = torch.Generator().manual_seed(23)
+    H, I, MI, V, E, NH = 256, 512, 512, 256, 4, 8
+    QL, KVL, QN, QR, VD = 64, 64, 64, 64, 64
+    IH, ID, TOPK = 16, 64, 16
+
+    def rnd(*shape, scale=0.04, dtype=torch.bfloat16):
+        return (torch.randn(*shape, generator=g) * scale).to(dtype)
+
+    def nvfp4_w(out_f, in_f):
+        packed = torch.randint(0, 256, (out_f, in_f // 2), generator=g, dtype=torch.uint8)
+        scale = (torch.rand(out_f, in_f // 16, generator=g) * 0.5 + 0.25).to(torch.float8_e4m3fn)
+        scale2 = torch.tensor(0.02, dtype=torch.float32)
+        return packed, scale, scale2
+
+    cfg = {
+        "architectures": ["GlmMoeDsaForCausalLM"],
+        "model_type": "glm_moe_dsa",
+        "hidden_size": H, "intermediate_size": I, "moe_intermediate_size": MI,
+        "num_hidden_layers": 2, "first_k_dense_replace": 1, "vocab_size": V,
+        "num_attention_heads": NH, "num_key_value_heads": NH,
+        "q_lora_rank": QL, "kv_lora_rank": KVL,
+        "qk_nope_head_dim": QN, "qk_rope_head_dim": QR, "v_head_dim": VD,
+        "rms_norm_eps": 1e-5, "hidden_act": "silu", "tie_word_embeddings": False,
+        "max_position_embeddings": 1024, "rope_theta": 10000.0,
+        "rope_interleave": True, "indexer_rope_interleave": True,
+        "index_n_heads": IH, "index_head_dim": ID, "index_topk": TOPK,
+        "indexer_types": ["full", "shared"],
+        "n_routed_experts": E, "num_experts_per_tok": 2, "n_shared_experts": 1,
+        "norm_topk_prob": True, "routed_scaling_factor": 1.0, "n_group": 1, "topk_group": 1,
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "config_groups": {"group_0": {"weights": {"num_bits": 4, "type": "float", "group_size": 16}}},
+            "quant_algo": "NVFP4",
+            "exclude_modules": ["*self_attn*", "*shared_experts*", "*layers.0.mlp*", "*.mlp.gate", "*embed*", "*lm_head*"],
+        },
+    }
+    t = {
+        "model.embed_tokens.weight": rnd(V, H, scale=0.5),
+        "model.norm.weight": torch.ones(H, dtype=torch.bfloat16),
+        "lm_head.weight": rnd(V, H),
+    }
+    for L in range(2):
+        a = f"model.layers.{L}.self_attn"
+        t[f"{a}.q_a_proj.weight"] = rnd(QL, H)
+        t[f"{a}.q_a_layernorm.weight"] = torch.ones(QL, dtype=torch.bfloat16)
+        t[f"{a}.q_b_proj.weight"] = rnd(NH * (QN + QR), QL)
+        t[f"{a}.kv_a_proj_with_mqa.weight"] = rnd(KVL + QR, H)
+        t[f"{a}.kv_a_layernorm.weight"] = torch.ones(KVL, dtype=torch.bfloat16)
+        t[f"{a}.kv_b_proj.weight"] = rnd(NH * (QN + VD), KVL)
+        t[f"{a}.o_proj.weight"] = rnd(H, NH * VD)
+        if L == 0:
+            t[f"{a}.indexer.wq_b.weight"] = rnd(IH * ID, QL)
+            t[f"{a}.indexer.wk.weight"] = rnd(ID, H)
+            t[f"{a}.indexer.weights_proj.weight"] = rnd(IH, H)
+            t[f"{a}.indexer.k_norm.weight"] = torch.ones(ID, dtype=torch.bfloat16)
+            t[f"{a}.indexer.k_norm.bias"] = torch.zeros(ID, dtype=torch.bfloat16)
+        t[f"model.layers.{L}.input_layernorm.weight"] = torch.ones(H, dtype=torch.bfloat16)
+        t[f"model.layers.{L}.post_attention_layernorm.weight"] = torch.ones(H, dtype=torch.bfloat16)
+        m = f"model.layers.{L}.mlp"
+        if L == 0:
+            t[f"{m}.gate_proj.weight"] = rnd(I, H)
+            t[f"{m}.up_proj.weight"] = rnd(I, H)
+            t[f"{m}.down_proj.weight"] = rnd(H, I)
+        else:
+            t[f"{m}.gate.weight"] = rnd(E, H)
+            t[f"{m}.gate.e_score_correction_bias"] = rnd(E, scale=0.1, dtype=torch.float32)
+            t[f"{m}.shared_experts.gate_proj.weight"] = rnd(MI, H)
+            t[f"{m}.shared_experts.up_proj.weight"] = rnd(MI, H)
+            t[f"{m}.shared_experts.down_proj.weight"] = rnd(H, MI)
+            for e in range(E):
+                for proj, shape in (("gate_proj", (MI, H)), ("up_proj", (MI, H)), ("down_proj", (H, MI))):
+                    w, s, s2 = nvfp4_w(*shape)
+                    t[f"{m}.experts.{e}.{proj}.weight"] = w
+                    t[f"{m}.experts.{e}.{proj}.weight_scale"] = s
+                    t[f"{m}.experts.{e}.{proj}.weight_scale_2"] = s2
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "config.json").write_text(json.dumps(cfg))
+    save_file(t, str(folder / "model-00001-of-00001.safetensors"))
+    (folder / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {k: "model-00001-of-00001.safetensors" for k in t}})
+    )
+
+
+@pytest.mark.parametrize("world_size", [
+    pytest.param(n, marks=pytest.mark.skipif(torch.cuda.device_count() < n, reason=f"needs {n} GPUs"))
+    for n in (2, 4)
+])
+def test_glm_moe_dsa_engine_tp_matches_one_gpu(tmp_path, world_size):
+    """End-to-end Engine TP parity for GLM-5.2 (dense + NVFP4 MoE + IndexShare full/shared DSA)."""
+    import torch.multiprocessing as mp
+
+    ckpt = tmp_path / "glm52_nvfp4"
+    _write_tiny_glm_moe_dsa_nvfp4(ckpt)
+    prompt = torch.randint(0, 256, (28,), generator=torch.Generator().manual_seed(7)).tolist()
+    # triton NVFP4 expert kernel runs on every CUDA arch (sm_89 and sm_100+).
+    q_be = "moe.nvfp4=triton" if torch.cuda.get_device_capability(0)[0] < 10 else None
+    out1, outn = str(tmp_path / "tp1.pt"), str(tmp_path / f"tp{world_size}.pt")
+    mp.spawn(_run_mla_engine_rank, args=(1, _free_tcp_port(), str(ckpt), prompt, 3, out1, q_be), nprocs=1, join=True)
+    mp.spawn(_run_mla_engine_rank, args=(world_size, _free_tcp_port(), str(ckpt), prompt, 3, outn, q_be), nprocs=world_size, join=True)
+    ref, got = torch.load(out1), torch.load(outn)
+    for phase in ("prefill", "decode"):
+        diff = (got[phase] - ref[phase]).abs().max().item()
+        scale = ref[phase].abs().max().item() + 1e-8
+        assert diff / scale < 3e-2, f"GLM-5.2 {phase}: diff {diff} vs scale {scale}"
+        assert torch.equal(got[phase].argmax(-1), ref[phase].argmax(-1)), f"GLM-5.2 {phase}: argmax mismatch"
+
+
+@pytest.mark.parametrize("world_size", [
+    pytest.param(n, marks=pytest.mark.skipif(torch.cuda.device_count() < n, reason=f"needs {n} GPUs"))
+    for n in (2, 4)
+])
+def test_deepseek_v41_engine_tp_matches_one_gpu(tmp_path, world_size):
+    """End-to-end Engine TP parity for DeepSeek-V4.1 (FP8 block-32 dense + wo_a + MXFP4 MoE + disk Engram)."""
+    import torch.multiprocessing as mp
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from tests.models.deepseek_v41.common import VOCAB, write_tiny_checkpoint
+
+    ckpt = tmp_path / "dsv41_fp8_mxfp4"
+    # 1152 = 9 * 128 (mirrors DeepSeek-V4.1's 2304 = 9 * 256): exercises non-256-aligned decode K tiles at TP=2 (576) and TP=4 (288).
+    write_tiny_checkpoint(str(ckpt), seed=11, quantized=True, random_gate=True, num_attention_heads=8, o_groups=4, moe_intermediate_size=1152)
+    tok = Tokenizer(models.WordLevel({f"w{i}": i for i in range(VOCAB)}, unk_token="w0"))
+    PreTrainedTokenizerFast(tokenizer_object=tok).save_pretrained(str(ckpt))
+    prompt = torch.randint(3, VOCAB, (160,), generator=torch.Generator().manual_seed(9)).tolist()
+    out1, outn = str(tmp_path / "tp1.pt"), str(tmp_path / f"tp{world_size}.pt")
+    mp.spawn(_run_mla_engine_rank, args=(1, _free_tcp_port(), str(ckpt), prompt, 3, out1, None), nprocs=1, join=True)
+    mp.spawn(_run_mla_engine_rank, args=(world_size, _free_tcp_port(), str(ckpt), prompt, 3, outn, None), nprocs=world_size, join=True)
+    ref, got = torch.load(out1), torch.load(outn)
+    for phase in ("prefill", "decode"):
+        diff = (got[phase] - ref[phase]).abs().max().item()
+        scale = ref[phase].abs().max().item() + 1e-8
+        assert diff / scale < 3e-2, f"DeepSeek-V4.1 {phase}: diff {diff} vs scale {scale}"
+        assert torch.equal(got[phase].argmax(-1), ref[phase].argmax(-1)), f"DeepSeek-V4.1 {phase}: argmax mismatch"
