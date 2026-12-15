@@ -161,7 +161,8 @@ def test_gptoss_piece_rules_agree_with_its_tp_reader():
 
 
 @pytest.mark.parametrize("make_method, alignment", [
-    (FORMATS["ds_mxfp4"][0], 256),  # the decode kernel's K tile (and the 128 W4A8 activation block)
+    (FORMATS["ds_mxfp4"][0], 128),  # the 128 W4A8 activation block (DeepSeek-V4)
+    (lambda i: Mxfp4MoEMethod(_cfg(i, act_block=32), "triton"), 32),  # 32-value MXFP4 / W4A8 block (DeepSeek-V4.1, I=2304)
     (FORMATS["nvfp4"][0], 16),
     (FORMATS["bf16"][0], 1),
     (FORMATS["gptoss"][0], 32),

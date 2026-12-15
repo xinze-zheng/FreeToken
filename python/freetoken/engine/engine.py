@@ -456,6 +456,9 @@ def _make_dummy_weight_state_dict(
             t = torch.empty(param.shape, dtype=param.dtype, device=device)
             t.view(torch.uint8).random_(0, 16)
             state_dict[key] = t
+        elif param.dtype == torch.float8_e8m0fnu:
+            # e8m0 exponent codes: 127 encodes scale 1.0 (torch.randn is not implemented for e8m0).
+            state_dict[key] = torch.full(param.shape, 127, dtype=torch.uint8, device=device).view(param.dtype)
         elif param.dtype.is_floating_point or param.dtype.is_complex:
             state_dict[key] = torch.randn(param.shape, dtype=param.dtype, device=device)
         elif param.dtype == torch.uint8 and key.endswith("weight_scale_inv"):
@@ -564,6 +567,7 @@ class Engine:
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
         # the routed experts split across the TP ranks, their input all-reduced by attention
+        set_rope_device(self.device)
         self.split_experts = (
             self._place_experts(config)
             if self._uses_shard_specs and getattr(config.model_config, "is_moe", False) and config.model_config.moe_intermediate_size > 0
@@ -571,7 +575,6 @@ class Engine:
         )
 
         # ======================= Model initialization ========================
-        set_rope_device(self.device)
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self._load_weights(config)

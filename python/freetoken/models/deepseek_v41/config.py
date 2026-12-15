@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 from typing import Any
 
+from freetoken.distributed import ParallelGroup
 from freetoken.models.config import DSV4AttentionGroupConfig, ModelConfig, RotaryConfig
 
 from .args import DeepseekV41Args
@@ -96,4 +97,47 @@ def parse_config(hf_config: Any) -> ModelConfig:
     return model_config_from_args(args, max_position=max_position, vision=vision, image_token_id=getattr(hf_config, "image_token_id", None))
 
 
-__all__ = ["model_config_from_args", "parse_config"]
+def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+    """Validate DeepSeek-V4.1's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    a, n = model_config.dsv41_args, tp.size
+    if n == 1:
+        return
+    splits = {
+        f"{a.o_groups} output groups (of {a.n_heads // a.o_groups} heads)": a.o_groups % n == 0 and a.n_heads % n == 0,
+        f"the {a.moe_inter_dim}-wide shared expert": a.moe_inter_dim % n == 0,
+        f"a {a.vocab_size}-token vocab": a.vocab_size % n == 0,
+    }
+    for what, ok in splits.items():
+        if not ok:
+            raise ValueError(f"DeepSeek-V4.1 cannot split {what} {n} ways; pass a --tp that does")
+    quant = getattr(model_config, "quant", None)
+    if quant is not None:
+        from freetoken.layers.quantization.scheme import QuantKind, fp8_block_size
+
+        for name, dim in (
+            ("model.layers.0.attn.wq_b", a.n_heads * a.head_dim),
+            ("model.layers.0.attn.wo_a", a.o_groups * a.o_lora_rank),
+            ("model.layers.0.attn.wo_b", a.o_groups * a.o_lora_rank),
+            ("model.layers.0.ffn.shared_experts.w1", a.moe_inter_dim),
+            ("model.layers.0.ffn.shared_experts.w2", a.moe_inter_dim),
+            ("model.layers.0.ffn.shared_experts.w3", a.moe_inter_dim),
+        ):
+            scheme = quant.scheme_for(name)
+            if scheme is not None and scheme.kind is QuantKind.FP8_BLOCK:
+                block = fp8_block_size(scheme)
+                if (dim // n) % block:
+                    raise ValueError(
+                        f"DeepSeek-V4.1 cannot split {name} ({dim}) {n} ways into fp8 blocks of {block}; pass a --tp that does"
+                    )
+    if model_path is not None:
+        from freetoken.distributed.plan import validate_split_expert_checkpoint
+
+        validate_split_expert_checkpoint(model_path)
+
+
+def validate_gguf_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+    if tp.size > 1:
+        raise ValueError("DeepSeek-V4.1 GGUF files serve --tp 1 only: their ggml experts cannot be sliced across GPUs")
+
+
+__all__ = ["model_config_from_args", "parse_config", "validate_parallel", "validate_gguf_parallel"]
