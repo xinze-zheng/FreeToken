@@ -1,5 +1,5 @@
 """DeepSeek-V4.1 MoE block: sqrtsoftplus router with a selection-only correction bias, one shared
-clamped-SwiGLU expert, and the routed MXFP4 experts on the shared offload cache.
+clamped-SwiGLU expert, and resident or offloaded routed MXFP4 experts.
 
 Router (reference ``Gate``): ``scores = sqrt(softplus(x @ W^T))`` in fp32; the bias picks the experts,
 the unbiased scores weight them (renormalized, ``+1e-20`` as in training), times ``route_scale``.

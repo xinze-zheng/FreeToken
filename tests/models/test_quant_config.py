@@ -22,7 +22,7 @@ import torch
 
 from freetoken.distributed.info import set_tp_info, try_get_tp_info
 from freetoken.engine.config import EngineConfig
-from freetoken.layers import set_rope_device
+from freetoken.layers import MoELayer, set_rope_device
 from freetoken.layers.quantization import (
     CompressedTensorsConfig,
     Fp8BlockConfig,
@@ -162,6 +162,12 @@ def _dsv4(model, idx):
     assert "model.layers.2.attn.wq_a.weight_scale_inv" in keys and "model.layers.2.attn.wq_a.scale" not in keys
     assert "model.layers.2.attn.compressor.wkv.weight_scale_inv" not in keys
     assert "model.head.weight" in keys and not any(".ffn.experts." in k for k in keys)
+
+
+def _dsv4_fused(model, idx):
+    _dsv4(model, idx)
+    experts = op_at(model, "model.layers.2.ffn.experts")
+    assert type(experts) is MoELayer and not experts.state_dict()
 
 
 def _banked_experts(model, idx):
@@ -319,6 +325,9 @@ CASES = [
             "attn.compressor.wkv", "attn.compressor.wgate", "attn.indexer.weights_proj", "attn.indexer.compressor.wkv")},
         "model.head": BF16, "model.layers.2.ffn.experts": (Mxfp4MoEMethod, "triton"),
     }, check=_dsv4),
+    Case("deepseek-ai/DeepSeek-V4-Flash-0731", Fp8BlockConfig, {
+        "model.layers.2.ffn.experts": (Mxfp4MoEMethod, "triton"),
+    }, strategy="fused", check=_dsv4_fused),
     # online df11 leaves the compressors bf16: their forward reads the weight directly
     Case("deepseek-ai/DeepSeek-V4-Flash-0731", Fp8BlockConfig, {
         "model.embed": Df11EmbeddingMethod, "model.layers.2.attn.indexer.weights_proj": Df11LinearMethod,
