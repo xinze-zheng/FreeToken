@@ -29,7 +29,7 @@ P = 128
 
 
 class TinyEngine:
-    def __init__(self, checkpoint: str, *, max_seq_len: int = 1024, max_running_req: int = 2, swa_decoder_replay: str = "exact", engram_table=None, quantized: bool = False):
+    def __init__(self, checkpoint: str, *, max_seq_len: int = 1024, max_running_req: int = 2, swa_decoder_replay: str = "exact", engram_table=None, quantized: bool = False, moe_strategy: str | None = None):
         self.device = torch.device("cuda")
         self.checkpoint = checkpoint
         if try_get_tp_info() is None:
@@ -44,12 +44,16 @@ class TinyEngine:
         args.swa_decoder_replay = swa_decoder_replay
         self.args = args
         quant = NoQuantConfig()
-        offload = quantized or gguf
-        if offload:
+        quantized_ckpt = quantized or gguf
+        if quantized_ckpt:
             from freetoken.models.register import checkpoint_quant_config, get_model_spec
 
             quant = checkpoint_quant_config(checkpoint, hf_config, get_model_spec(mc.architectures[0] if not gguf else "DeepseekV41GGUFForCausalLM"))
-        self.config = replace(mc, moe_strategy="offload" if offload else "fused", decode_target="gpu", quant=quant)
+        from freetoken.moe import is_offload_moe_strategy
+
+        strategy = moe_strategy if moe_strategy is not None else ("offload" if quantized_ckpt else "fused")
+        offload = is_offload_moe_strategy(strategy)
+        self.config = replace(mc, moe_strategy=strategy, decode_target="gpu", quant=quant)
         mc = self.config
         with torch.device("meta"), torch_dtype(torch.bfloat16):
             self.model = create_model(self.config)

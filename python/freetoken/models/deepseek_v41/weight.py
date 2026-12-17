@@ -93,11 +93,11 @@ def iter_weights(model_path: str, device, *, include_moe_experts: bool = True, i
 
     try:
         if include_moe_experts:
-            # Resident experts support unquantized checkpoints; FP4 uses the offload cache.
+            # Dense state-dict loading only covers unquantized checkpoints; FP4 experts load as banks.
             if reader.has("layers.0.ffn.experts.0.w1.scale"):
                 raise ValueError(
-                    "DeepSeek-V4.1's fp4 routed experts are served from the offload cache; run with "
-                    "--moe-strategy offload (include_moe_experts must be False)."
+                    "DeepSeek-V4.1's fp4 routed experts load as expert banks, not dense state-dict weights "
+                    "(include_moe_experts must be False)."
                 )
             for L in range(args.n_layers):
                 p = f"layers.{L}.ffn.experts"

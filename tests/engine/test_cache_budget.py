@@ -148,7 +148,10 @@ def _dsv4_adjust_cfg(**over):
         moe_cache_auto = True
         moe_cache_size = 0
         moe_cache_rate = None
+        moe_cache_mem = None
         moe_strategy = "offload"
+        moe_prefill_hit_d2d = False
+        moe_prefill_overlap = True
         max_running_req = 1
         cuda_graph_max_bs = 1
         cuda_graph_bs = [1]
@@ -187,6 +190,31 @@ def test_adjust_config_allows_auto_for_dsv4():
     assert cfg.moe_strategy == "offload"
     assert cfg.moe_cache_auto is True  # resolved later at engine init, not here
     assert cfg.page_size == 128  # DSV4's KV page is the P-token window page
+
+
+def test_adjust_config_allows_fused_for_ds_fp4():
+    from freetoken.engine.engine import _adjust_config, _fused_resident_ok
+
+    cfg = _dsv4_adjust_cfg(moe_strategy="fused", moe_cache_auto=True)
+    assert _fused_resident_ok(cfg.model_config) is True
+    _adjust_config(cfg)
+    assert cfg.moe_strategy == "fused"
+    assert cfg.moe_cache_auto is False
+    assert cfg.moe_cache_size == 0
+    assert cfg.model_config.moe_strategy == "fused"
+    assert cfg.model_config.decode_target == "gpu"
+
+
+@pytest.mark.parametrize("unified, expected", [(True, "fused"), (False, "offload")])
+def test_adjust_config_auto_strategy_for_ds_fp4(monkeypatch, unified, expected):
+    import freetoken.engine.engine as engine_module
+    from freetoken.engine.engine import _adjust_config
+
+    monkeypatch.setattr(engine_module, "_is_unified_memory_gpu", lambda index=None: unified)
+    cfg = _dsv4_adjust_cfg(moe_strategy="auto", moe_cache_auto=False)
+    _adjust_config(cfg)
+    assert cfg.moe_strategy == expected
+    assert cfg.moe_cache_auto is (expected == "offload")
 
 
 def test_adjust_config_resolves_num_tokens_for_dsv4():
