@@ -221,9 +221,9 @@ def iter_gguf_weights(
     include_non_moe: bool,
     include_vision: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """The dense state dict from the GGUF, in the names the HF loader yields; the routed experts load as offload banks (``freetoken.models.gguf.experts``) and the Engram table streams from disk."""
+    """The dense state dict from the GGUF, in the names the HF loader yields; the routed experts load as expert banks (``freetoken.models.gguf.experts``) and the Engram table streams from disk."""
     if include_moe_experts:
-        raise ValueError("DeepSeek-V4.1 routed experts are served from the offload cache; run with --moe-strategy offload (include_moe_experts must be False).")
+        raise ValueError("DeepSeek-V4.1 routed experts load as expert banks, not dense state-dict weights (include_moe_experts must be False).")
     if not include_non_moe:
         return
     from freetoken.utils import cached_load_hf_config

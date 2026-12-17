@@ -1,5 +1,5 @@
-"""DSV4 MoE: sqrtsoftplus/hash router, shared SwiGLU expert, offloaded MXFP4 routed
-experts (GPU slot-cache / cpu / hybrid decode paths)."""
+"""DSV4 MoE: sqrtsoftplus/hash router, shared SwiGLU expert, and MXFP4 routed
+experts (resident 'fused' banks or offload GPU slot-cache / cpu / hybrid decode paths)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ import torch.nn.functional as F
 from freetoken.distributed import get_parallel
 from freetoken.kernel.triton.dsv4.bf16_linear import bf16_linear_fp32
 from freetoken.kernel.triton.dsv4.swiglu import fused_swiglu
-from freetoken.layers import BaseOP, LinearColParallel, LinearRowParallel, OffloadMoELayer
+from freetoken.layers import BaseOP, LinearColParallel, LinearRowParallel, MoELayer, OffloadMoELayer
 from freetoken.mm import MM_PAD_SHIFT_VALUE
+from freetoken.moe import is_offload_moe_strategy
 
 from .args import DeepseekV4Args
 
@@ -147,7 +148,7 @@ class DSV4OffloadMoELayer(OffloadMoELayer):
 
 
 class MoE(BaseOP):
-    """Sparse MoE: hash/score router -> offloaded MXFP4 routed experts + shared expert."""
+    """Sparse MoE: hash/score router -> resident or offloaded MXFP4 routed experts + shared expert."""
 
     def __init__(
         self, layer_id: int, args: DeepseekV4Args, *, strategy: str = "offload", decode_target: str = "gpu",
@@ -156,10 +157,24 @@ class MoE(BaseOP):
         self.dim = args.dim
         self.gate = Gate(layer_id, args)
         self.shared_experts = Expert(args.dim, args.moe_inter_dim, args.swiglu_limit, quant_config=quant_config, prefix=f"{prefix}.shared_experts")
-        self.experts = DSV4OffloadMoELayer(
-            layer_id, args, strategy=strategy, decode_target=decode_target,
-            quant_config=quant_config, prefix=f"{prefix}.experts",
-        )
+        if is_offload_moe_strategy(strategy):
+            self.experts: MoELayer = DSV4OffloadMoELayer(
+                layer_id, args, strategy=strategy, decode_target=decode_target,
+                quant_config=quant_config, prefix=f"{prefix}.experts",
+            )
+        else:
+            self.experts = MoELayer(
+                num_experts=args.n_routed_experts,
+                top_k=args.n_activated_experts,
+                hidden_size=args.dim,
+                intermediate_size=args.moe_inter_dim,
+                renormalize=True,
+                activation="swiglu_clamp",
+                limit=args.swiglu_limit,
+                layer_id=layer_id,
+                quant_config=quant_config,
+                prefix=f"{prefix}.experts",
+            )
 
     def forward(self, x: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
         shape = x.size()

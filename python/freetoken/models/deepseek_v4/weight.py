@@ -82,17 +82,17 @@ def iter_weights(
 ):
     """Stream resident (non-expert) weights as ``(name, tensor)`` keyed to engine params.
 
-    Routed MXFP4 experts come from the offload cache, so ``include_moe_experts`` must be
-    False (DeepSeek-V4 only runs ``--moe-strategy offload``). Tensors yielded in checkpoint
-    dtype (fp8 + e8m0 preserved); ``wo_a`` dequantized to bf16 to match the reference einsum.
+    Routed MXFP4 experts load as expert banks (resident or offloaded), so ``include_moe_experts``
+    must be False. Tensors yielded in checkpoint dtype (fp8 + e8m0 preserved); ``wo_a``
+    dequantized to bf16 to match the reference einsum.
     ``include_vision`` (the engine's active-encoder set) drops the ``visual.*`` tower
     tensors; the router biases stay in either way, since the gate builds
     them on any vision checkpoint.
     """
     if include_moe_experts:
         raise ValueError(
-            "DeepSeek-V4 routed experts are served from the offload cache; "
-            "run with --moe-strategy offload (include_moe_experts must be False)."
+            "DeepSeek-V4 routed experts load as expert banks, not dense state-dict weights "
+            "(include_moe_experts must be False)."
         )
     if not include_non_moe:
         return

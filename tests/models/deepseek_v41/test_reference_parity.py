@@ -146,6 +146,47 @@ def test_quantized_offload_prefill_and_decode_match_reference(tmp_path, mode, ba
         _compare(f"quantized {mode} decode {step}", got, want, tol=QUANT_TOL)
 
 
+def test_quantized_fused_prefill_and_decode_match_offload_and_reference(tmp_path):
+    """ds_fp4 resident ('fused') experts on DeepSeek-V4.1 match both offload and the reference"""
+    from freetoken.layers import MoELayer, OffloadMoELayer, iter_moe_layers
+    from freetoken.layers.quantization.moe.base import is_resident
+    from .harness import TinyEngine
+
+    tensors = write_tiny_checkpoint(str(tmp_path), seed=11, quantized=True)
+    text = tiny_text_config(moe_intermediate_size=256)
+    ref = Reference(tensors, text, max_seq_len=1024, max_batch_size=3, quantized=True)
+    offload_eng = TinyEngine(str(tmp_path), swa_decoder_replay="exact", quantized=True, moe_strategy="offload")
+    fused_eng = TinyEngine(str(tmp_path), swa_decoder_replay="exact", quantized=True, moe_strategy="fused")
+    _engram_table_for(offload_eng, tensors, text)
+    _engram_table_for(fused_eng, tensors, text)
+
+    layers = list(iter_moe_layers(fused_eng.model))
+    assert len(layers) == text["num_hidden_layers"]
+    for i, layer in enumerate(layers):
+        assert type(layer) is MoELayer and not isinstance(layer, OffloadMoELayer)
+        assert layer.layer_id == i and is_resident(layer)
+        assert layer.quant_method.cpu_format == "ds_fp4" and layer.quant_method.cfg.act_block == 32
+
+    # 2 x 400 = 800 tokens -> 1600 routes (>= _GROUPED_MIN_ROUTES=768) exercises grouped prefill GEMM
+    ids = torch.stack([_tokens(400, 1 + i) for i in range(2)])
+    want = ref.prefill_batch(ids)
+    off_reqs = [offload_eng.new_request(i, row.tolist()) for i, row in enumerate(ids)]
+    fused_reqs = [fused_eng.new_request(i, row.tolist()) for i, row in enumerate(ids)]
+    off_logits = offload_eng.prefill(off_reqs)
+    fused_logits = fused_eng.prefill(fused_reqs)
+    assert torch.equal(fused_logits, off_logits)
+    _compare("quantized fused prefill", fused_logits, want, tol=QUANT_TOL)
+    offload_eng.finish_prefill(off_reqs)
+    fused_eng.finish_prefill(fused_reqs)
+    for step in range(3):
+        token = want.argmax(-1)
+        want = ref.decode(token, ids.shape[-1] + step)
+        off_logits = offload_eng.decode(off_reqs, token.tolist())
+        fused_logits = fused_eng.decode(fused_reqs, token.tolist())
+        assert torch.equal(fused_logits, off_logits)
+        _compare(f"quantized fused decode {step}", fused_logits, want, tol=QUANT_TOL)
+
+
 def test_exact_prefill_and_greedy_decode_match_the_reference(checkpoint):
     from .harness import TinyEngine
 
