@@ -1,9 +1,11 @@
-"""Routed experts split across this host's GPUs: ``--tp N`` with an expert group in the model's parallel plan.
+"""Routed experts split across GPUs: ``--tp N`` with an expert group in the model's parallel plan.
 
 Model-independent. Given the plan's expert group and the expert kernel the MoE layers bind, ``SplitExperts.place``
-places each rank's slice of the intermediate dim, the host banks and the CPU pools (``moe/placement.py``); the object
-then answers what the engine needs from a split-expert rank: the banks it loads and pins, where its GPU slice lies in
-them, whether its node's ranks share a CPU pool, and whether this rank runs that pool.
+places each rank's slice of the intermediate dim, the host banks and the CPU pools (``moe/placement.py``) for offload
+strategies; the object then answers what the engine needs from a split-expert rank: the banks it loads and pins, where
+its GPU slice lies in them, whether its node's ranks share a CPU pool, and whether this rank runs that pool. For
+resident ('fused') strategies, ``place_resident_experts`` validates the ranks and returns this rank's aligned slice
+(each rank loads its own device banks directly, with no shared host banks).
 """
 
 from __future__ import annotations
@@ -34,6 +36,63 @@ def _merge_node_cores(rank_node_cores: Sequence[Mapping[int | None, Sequence[int
     return {node: sorted(cores) for node, cores in merged.items()}
 
 
+def _check_split_ranks(config: EngineConfig, method, layer_methods, *, device, cpu_group, require_same_host: bool):
+    from freetoken.distributed import get_parallel
+    from freetoken.moe.expert_banks import is_mixed
+    from freetoken.moe.placement import gpu_numa_node, node_physical_cores
+
+    tp = get_parallel().tp
+    if tp.size != config.tp_info.size:
+        raise ValueError(f"TP group of {tp.size} ranks in a world of {config.tp_info.size} is not served")
+    if method is None or is_mixed(layer_methods) or method.kind is QuantKind.GGUF:
+        raise ValueError("routed experts split across GPUs must all be in one non-GGUF format")
+    slicing = method.expert_slicing()
+    records: list = [None] * tp.size
+    gpu = (torch.cuda.get_device_name(device), torch.cuda.get_device_capability(device))
+    torch.distributed.all_gather_object(
+        records, (os.uname().nodename, gpu_numa_node(device.index), node_physical_cores(), method.kernel.name, gpu),
+        group=cpu_group,
+    )
+    if require_same_host and len({host for host, *_ in records}) != 1:
+        raise ValueError("GPUs that split the routed experts share host expert banks, so they must all be on one host")
+    # every rank routes the tokens, and with numa pools splits them between GPU and CPU, for itself: the ranks agree
+    # only while their GPUs compute alike (FREETOKEN_CHECK_SPLIT_EXPERTS=1 checks it)
+    gpus = [g for *_, g in records]
+    if len(set(gpus)) != 1:
+        raise ValueError(f"GPUs that split the routed experts must be one model, but they are {[name for name, _ in gpus]} (by rank)")
+    # each GPU picks its expert kernel for itself (W4A4 NVFP4 only where the GPU runs it), but the alignment and
+    # bank layout follow one kernel across ranks
+    kernels = [kernel for _, _, _, kernel, _ in records]
+    if len(set(kernels)) != 1:
+        raise ValueError(
+            f"GPUs that split the routed experts need one {method.kind} expert kernel, but they picked "
+            f"{kernels} (by rank); pass --quant-backend moe.{method.kind.value}=<name> with a kernel every GPU runs"
+        )
+    return tp, slicing, records
+
+
+def place_resident_experts(config: EngineConfig, method, layer_methods, *, device, cpu_group) -> Interval:
+    """Place split resident ('fused') routed experts over get_parallel().tp; each rank loads only its own slice."""
+    from freetoken.layers.quantization.moe.shard import Interval
+
+    if is_offload_moe_strategy(config.moe_strategy):
+        raise ValueError(f"place_resident_experts requires a resident MoE strategy, got {config.moe_strategy!r}")
+    tp, slicing, _records = _check_split_ranks(
+        config, method, layer_methods, device=device, cpu_group=cpu_group, require_same_host=False,
+    )
+    slices = Interval.split(config.model_config.moe_intermediate_size, tp.size, align=slicing.alignment)
+    shard = slices[tp.rank]
+    slicing.check(shard)
+    logger.info_rank0(
+        f"expert placement (resident): GPU slices {[f'[{s.start}:{s.stop})' for s in slices]}"
+    )
+    if split_check.ENABLED:
+        split_check.enable(cpu_group, hybrid_split=False)
+        object.__setattr__(config, "cuda_graph_bs", [])
+        logger.info_rank0("FREETOKEN_CHECK_SPLIT_EXPERTS=1: comparing every MoE layer's routes across ranks, without CUDA graphs")
+    return shard
+
+
 class SplitExperts:
     def __init__(self, placement: ExpertPlacement, rank: int):
         self.placement = placement
@@ -43,43 +102,20 @@ class SplitExperts:
     def place(cls, config: EngineConfig, method, layer_methods, *, device, cpu_group) -> SplitExperts:
         """Place split routed experts over ``get_parallel().tp`` (a collective over ``cpu_group``). ``method`` is the offload
         expert method the layers bind at a provisional whole-width shard, ``layer_methods`` the per-layer ones when they differ."""
-        from freetoken.distributed import get_parallel
-        from freetoken.moe.expert_banks import is_mixed
-        from freetoken.moe.placement import gpu_numa_node, node_physical_cores, plan_expert_placement
+        from freetoken.moe.placement import plan_expert_placement
 
         model_config = config.model_config
-        tp = get_parallel().tp
         intermediate = model_config.moe_intermediate_size
-        if tp.size != config.tp_info.size:
-            raise ValueError(f"TP group of {tp.size} ranks in a world of {config.tp_info.size} is not served")
         if not is_offload_moe_strategy(config.moe_strategy):
-            raise ValueError("--tp splits the routed experts across GPUs only when they are offloaded; use --moe-strategy offload, hybrid or cpu")
+            raise ValueError(
+                "SplitExperts.place requires an offload MoE strategy (offload, hybrid, or cpu); "
+                "use place_resident_experts for resident 'fused' experts"
+            )
         if config.moe_prefill_hit_d2d:
             raise ValueError("routed experts split across GPUs do not combine with --moe-prefill-hit-d2d")
-        if method is None or is_mixed(layer_methods) or method.kind is QuantKind.GGUF:
-            raise ValueError("routed experts split across GPUs must all be in one non-GGUF format")
-        slicing = method.expert_slicing()
-        records: list = [None] * tp.size
-        gpu = (torch.cuda.get_device_name(device), torch.cuda.get_device_capability(device))
-        torch.distributed.all_gather_object(
-            records, (os.uname().nodename, gpu_numa_node(device.index), node_physical_cores(), method.kernel.name, gpu),
-            group=cpu_group,
+        tp, slicing, records = _check_split_ranks(
+            config, method, layer_methods, device=device, cpu_group=cpu_group, require_same_host=True,
         )
-        if len({host for host, *_ in records}) != 1:
-            raise ValueError("GPUs that split the routed experts share host expert banks, so they must all be on one host")
-        # every rank routes the tokens, and with numa pools splits them between GPU and CPU, for itself: the ranks agree
-        # only while their GPUs compute alike (FREETOKEN_CHECK_SPLIT_EXPERTS=1 checks it)
-        gpus = [g for *_, g in records]
-        if len(set(gpus)) != 1:
-            raise ValueError(f"GPUs that split the routed experts must be one model, but they are {[name for name, _ in gpus]} (by rank)")
-        # each GPU picks its expert kernel for itself (W4A4 NVFP4 only where the GPU runs it), but the shared banks, the
-        # placement's alignment and the bank loader's collectives follow one kernel
-        kernels = [kernel for _, _, _, kernel, _ in records]
-        if len(set(kernels)) != 1:
-            raise ValueError(
-                f"GPUs that split the routed experts share host banks packed for one {method.kind} expert kernel, but they picked "
-                f"{kernels} (by rank); pass --quant-backend moe.{method.kind.value}=<name> with a kernel every GPU runs"
-            )
         cpu = model_config.decode_target in ("cpu", "hybrid")
         nodes = [node for _, node, *_ in records]
         node_cores = _merge_node_cores([r[2] for r in records])
@@ -199,4 +235,4 @@ class SplitExperts:
         return None
 
 
-__all__ = ["SplitExperts"]
+__all__ = ["SplitExperts", "place_resident_experts"]

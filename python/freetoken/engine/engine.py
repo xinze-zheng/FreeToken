@@ -730,12 +730,18 @@ class Engine:
     def _place_experts(self, config: EngineConfig):
         """Place split routed experts (``moe/split_experts.py``) and record this rank's interval on ``ParallelState``."""
         from freetoken.layers.quantization.moe.shard import Interval
-        from freetoken.moe.split_experts import SplitExperts
+        from freetoken.moe.split_experts import SplitExperts, place_resident_experts
 
         state = get_parallel()
         # the kernel the sharded layers will bind: a provisional whole-width shard selects among the kernels that serve one
         state.expert_shard = Interval(0, config.model_config.moe_intermediate_size)
         model = _meta_model(config, config.model_config.decode_target)
+        if not is_offload_moe_strategy(config.moe_strategy):
+            state.expert_shard = place_resident_experts(
+                config, shared_moe_method(model), moe_layer_methods(model),
+                device=self.device, cpu_group=self.tp_cpu_group,
+            )
+            return None
         split = SplitExperts.place(
             config, shared_offload_method(model), offload_layer_methods(model),
             device=self.device, cpu_group=self.tp_cpu_group,
@@ -820,6 +826,7 @@ class Engine:
         )
 
     def _load_resident_experts(self, config: EngineConfig, layers) -> None:
+        shard = get_parallel().expert_shard
         with _weight_load_context():
             banks = load_expert_banks(
                 config.model_path,
@@ -830,6 +837,7 @@ class Engine:
                 parallel={"serial": False, "parallel": True}.get(config.expert_load, None),
                 resident=True,
                 layer_methods=[layer.quant_method for layer in sorted(layers, key=lambda layer: layer.layer_id)],
+                shard=shard,
             )
         attach_resident_banks(layers, banks)
 
@@ -2019,9 +2027,8 @@ def _adjust_ftw_quant_backend(model_path: str, quant_backend: QuantBackend) -> Q
     return QuantBackend(quant_backend.items + (((LayerKind.MOE, kind), kernel),))
 
 
-def offload_layer_methods(model) -> list | None:
-    """The expert method of each offload MoE layer of ``model``, by MoE-layer id; None for models whose MoE layers carry none (GGUF)."""
-    layers = [l for l in iter_offload_moe_layers(model) if getattr(l, "quant_method", None) is not None]
+def _layer_methods(layers) -> list | None:
+    layers = [l for l in layers if getattr(l, "quant_method", None) is not None]
     if not layers:
         return None
     layers.sort(key=lambda layer: layer.layer_id)
@@ -2029,20 +2036,38 @@ def offload_layer_methods(model) -> list | None:
     return [layer.quant_method for layer in layers]
 
 
-def shared_offload_method(model):
-    """The expert method the offload MoE layers of ``model`` use, or None for models whose MoE layers carry none (GGUF).
-
-    With experts of several formats (a checkpoint that keeps some layers unquantized) this is the format of the most
-    layers; the cache then takes every layer's method (``offload_layer_methods``) and keeps one slot pool per format."""
+def _shared_method(methods):
     from freetoken.moe.expert_banks import method_groups
 
-    methods = offload_layer_methods(model)
     if methods is None:
         return None
     groups = method_groups(methods)
     found = ", ".join(f"{m.kind} via {m.kernel.name}" + (f" on {len(ids)} layers" if len(groups) > 1 else "") for m, ids in groups)
     logger.info_rank0(f"MoE experts: {found}")
     return groups[0][0]
+
+
+def moe_layer_methods(model) -> list | None:
+    """The expert method of each MoE layer of ``model``, by MoE-layer id."""
+    return _layer_methods(iter_moe_layers(model))
+
+
+def shared_moe_method(model):
+    """The expert method the MoE layers of ``model`` use (most common format when mixed)."""
+    return _shared_method(moe_layer_methods(model))
+
+
+def offload_layer_methods(model) -> list | None:
+    """The expert method of each offload MoE layer of ``model``, by MoE-layer id; None for models whose MoE layers carry none (GGUF)."""
+    return _layer_methods(iter_offload_moe_layers(model))
+
+
+def shared_offload_method(model):
+    """The expert method the offload MoE layers of ``model`` use, or None for models whose MoE layers carry none (GGUF).
+
+    With experts of several formats (a checkpoint that keeps some layers unquantized) this is the format of the most
+    layers; the cache then takes every layer's method (``offload_layer_methods``) and keeps one slot pool per format."""
+    return _shared_method(offload_layer_methods(model))
 
 
 def _slot_limit(layer_methods) -> int | None:
